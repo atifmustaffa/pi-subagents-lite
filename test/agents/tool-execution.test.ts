@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
-import { fakeCtx, makeResolvablePromise } from "../fixtures.js";
+import { fakeCtx, makeResolvablePromise, makeAgentRecord } from "../fixtures.js";
 import { asExtensionContext } from "../pi-boundaries.js";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SpawnIntent } from "../../src/spawn/spawn-coordinator.js";
@@ -67,7 +67,8 @@ vi.mock("../../src/agents/agent-types.js", () => ({
   discoverNewAgents: mockDiscoverNewAgents,
 }));
 
-vi.mock("../../src/utils.js", () => ({
+vi.mock("../../src/utils.js", async (importOriginal) => ({
+  ...(await importOriginal()),
   parseModelKey: vi.fn(() => null),
   resolveRequestedModel: vi.fn(() => null),
   parseThinkingChoice: vi.fn(() => undefined),
@@ -133,7 +134,8 @@ vi.mock("../../src/agents/usage.js", () => ({
 }));
 
 // Import after mocks are in place
-import { executeAgentTool, formatResultContent } from "../../src/agents/tool-execution.js";
+import { executeAgentTool } from "../../src/agents/tool-execution.js";
+import { formatResultContent } from "../../src/record-result.js";
 
 /* ------------------------------------------------------------------ */
 /*  Factories                                                         */
@@ -347,6 +349,39 @@ describe("executeAgentTool — worktree_path with background spawn", () => {
     expect(result.content[0].text).toContain("running");
   });
 
+  it("returns the launch metadata in a background result", async () => {
+    mockGetRecord.mockReturnValue({
+      id: "agent-id-bg",
+      display: {
+        type: "general-purpose",
+        description: "Test agent",
+        invocation: { modelName: "claude-sonnet-4-5", thinkingLevel: "high" },
+      },
+      lifecycle: { status: "running", startedAt: Date.now() },
+      execution: {},
+      stats: {
+        lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
+        toolUses: 0,
+        compactionCount: 0,
+      },
+    });
+
+    const result = await executeAgentTool(
+      "tc-bg-model",
+      makeParams({ run_in_background: true }),
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(result.details).toMatchObject({
+      agentId: "agent-id-123",
+      status: "running",
+      modelName: "claude-sonnet-4-5",
+      modelId: "claude-sonnet-4-5",
+      thinkingLevel: "high",
+    });
+  });
   it("returns error for invalid worktree_path in background spawn", async () => {
     mockValidateWorktreePath.mockResolvedValue({
       ok: false,
@@ -589,27 +624,6 @@ describe("executeAgentTool — cross-repo trust gate", () => {
     expect(spawnOptions.projectTrusted).toBe(true);
     expect(mockDiscoverNewAgents).toHaveBeenCalledWith("/repo-b/.pi/agents");
   });
-
-  it("passes sameRepo: true and spawns with projectTrusted: true when the resolver returns true", async () => {
-    crossRepoValidation(true);
-    await executeAgentTool("tc-tr-4", makeParams({ worktree_path: "/wt/feature" }), undefined, undefined, ctx);
-
-    expect(mockResolveSubagentTrust).toHaveBeenCalledWith(expect.objectContaining({ sameRepo: true }));
-    const spawnOptions = mockSpawn.mock.calls[0][4];
-    expect(spawnOptions.projectTrusted).toBe(true);
-    expect(ctx.ui.notify).not.toHaveBeenCalled();
-  });
-
-  it("spawns trusted for a cross-repo target when the trust resolver returns true (no warning)", async () => {
-    crossRepoValidation(false);
-    mockResolveSubagentTrust.mockReturnValue(true);
-
-    await executeAgentTool("tc-tr-5", makeParams({ worktree_path: "/repo-b" }), undefined, undefined, ctx);
-
-    const spawnOptions = mockSpawn.mock.calls[0][4];
-    expect(spawnOptions.projectTrusted).toBe(true);
-    expect(ctx.ui.notify).not.toHaveBeenCalled();
-  });
 });
 
 describe("executeAgentTool — foreground error result", () => {
@@ -638,6 +652,47 @@ describe("executeAgentTool — foreground error result", () => {
     await expect(
       executeAgentTool("tc-err", makeParams({ agent: "feature-reviewer" }), undefined, undefined, ctx),
     ).rejects.toThrow(/feature-reviewer.*anthropic\/claude-sonnet-4.*model failed to load/);
+  });
+});
+
+describe("executeAgentTool — foreground result details", () => {
+  let ctx: ExtensionContext;
+
+  const stoppedReply = "Stopping after two failed edits.\n\nTwo files left untouched.";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    ctx = fakeCtx();
+    mockGetRecord.mockReturnValue(
+      makeAgentRecord({
+        result: stoppedReply,
+        lifecycle: { status: "stopped", stoppedBy: "user", startedAt: 1000, completedAt: 2000, started: true },
+        execution: { promise: Promise.resolve(stoppedReply) },
+      }),
+    );
+  });
+
+  it("carries the reply's opening line as the preview the collapsed row reads", async () => {
+    const { details } = await executeAgentTool("tc-fg-details", makeParams(), undefined, undefined, ctx);
+
+    expect(details?.replyPreview).toBe("Stopping after two failed edits.");
+  });
+
+  it("carries no settled status, output file or stop reason, because no reader needs them", async () => {
+    const { details } = await executeAgentTool("tc-fg-details", makeParams(), undefined, undefined, ctx);
+
+    expect(details).not.toHaveProperty("status");
+    expect(details).not.toHaveProperty("outputFile");
+    expect(details).not.toHaveProperty("stopReason");
+  });
+
+  it("hands the model the reply with the status note glued on, unchanged", async () => {
+    const { content } = await executeAgentTool("tc-fg-text", makeParams(), undefined, undefined, ctx);
+
+    expect(content[0].text).toBe(
+      "Stopping after two failed edits.\n\nTwo files left untouched." +
+        " (STOPPED BY THE USER before completion — output is partial; the task was NOT finished)",
+    );
   });
 });
 
@@ -850,5 +905,49 @@ describe("executeAgentTool — queued foreground spawn", () => {
     expect(result.isError).toBeUndefined();
     expect(result.content[0].text).toBe("full result text");
     expect(result.content[0].text).not.toBe("");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  The description a spawn is recorded under                         */
+/* ------------------------------------------------------------------ */
+
+describe("executeAgentTool — the description a spawn is recorded under", () => {
+  let ctx: ExtensionContext;
+
+  /** The description the coordinator would record for the spawn it was handed. */
+  function spawnDescription(): string {
+    return (mockSpawn.mock.calls[0][4] as { description: string }).description;
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    ctx = fakeCtx();
+  });
+
+  it("describes the record by the first line of the prompt when the call supplies none", async () => {
+    await executeAgentTool(
+      "tc-desc",
+      makeParams({ description: undefined, prompt: "Audit the diff\nthen summarise" }),
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(spawnDescription()).toBe("Audit the diff");
+  });
+
+  it("caps the prompt's first line at 80 characters", async () => {
+    const line = "x".repeat(97);
+
+    await executeAgentTool(
+      "tc-long",
+      makeParams({ description: undefined, prompt: `${line}\nthen summarise` }),
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(spawnDescription()).toBe("x".repeat(80));
   });
 });

@@ -46,6 +46,7 @@ export function formatWatchdogSummary(lifecycle: AgentLifecycle): string | undef
   return detail.kind === "tool" ? `watchdog: ${detail.toolName} >${formatMs(detail.elapsedMs)}` : "watchdog: idle";
 }
 
+/** The note tail getStatusNote appends, e.g. ` (STOPPED BY YOU before completion…)`. Empty when the status carries no note. */
 export function getStatusNote(lifecycle: AgentLifecycle): string {
   const note =
     lifecycle.status === "stopped"

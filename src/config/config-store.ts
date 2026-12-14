@@ -19,6 +19,7 @@
 import type { SubagentsConfig, SessionModelOverrides } from "../models/model-precedence.ts";
 import { resolveModel } from "../models/model-precedence.ts";
 import type { AgentWidget } from "../ui/agent-widget.ts";
+import type { StatsVisibility } from "../ui/format.ts";
 import type { AgentManager } from "../agents/agent-manager.ts";
 import { CONFIG_AGENT_NON_MODEL_KEYS, type ModelThinkingPlacement } from "./types.ts";
 import type { SystemPromptMode } from "../agents/types.ts";
@@ -26,6 +27,7 @@ import type { ThinkingChoice } from "../types.ts";
 import {
   VALID_SYSTEM_PROMPT_MODES,
   DEFAULT_WATCHDOG_TIMEOUT_MINUTES,
+  DEFAULT_UNGROUPED_TOOLS,
   MIN_FINISHED_RETENTION_MINUTES,
   MODEL_FAMILY_KEYS,
   createConfigIO,
@@ -140,6 +142,12 @@ export interface ResolvedAgentSettings {
   readonly outputTranscript: boolean;
   /** Whether agent colors (spinner, status icons, picker bullets) are enabled. Default: true. */
   readonly showAgentColors: boolean;
+  /** Whether the widget names the programs a running `bash` call started (Linux `/proc` sampling). Default: false. */
+  readonly widgetShowBashPrograms: boolean;
+  /** Whether the conversation viewer groups eligible tool calls into summaries. An absent setting means on. */
+  readonly compactToolCalls: boolean;
+  /** Tool names the viewer renders individually and never groups. An absent setting means DEFAULT_UNGROUPED_TOOLS. */
+  readonly ungroupedTools: readonly string[];
 }
 
 /** Side-effect targets, injected after construction. */
@@ -164,7 +172,9 @@ export class ConfigStore {
 
   constructor(io: ConfigIO = fileConfigIO) {
     this.io = io;
-    const loaded = io.load();
+    // events.ts loadConfigAndRegisterAgents reloads these layers at session_start and reports what it
+    // finds there; a reporting read here would print the same diagnostics twice per Pi start.
+    const loaded = io.load({ report: false });
     this.globalRaw = loaded.global;
     this.projectRaw = loaded.project;
     this.projectStatus = loaded.projectStatus;
@@ -239,6 +249,26 @@ export class ConfigStore {
       idleTimeoutMinutes: a.idleTimeoutMinutes ?? DEFAULT_WATCHDOG_TIMEOUT_MINUTES,
       outputTranscript: a.outputTranscript === true,
       showAgentColors: a.showAgentColors !== false,
+      widgetShowBashPrograms: a.widgetShowBashPrograms === true,
+      compactToolCalls: a.compactToolCalls !== false,
+      // Absent means the built-in exclusions; a stored [] means none.
+      ungroupedTools: a.ungroupedTools ?? DEFAULT_UNGROUPED_TOOLS,
+    };
+  }
+
+  /** Visibility flags the widget's stats line and the viewer's header both read, so they agree. */
+  get statsVisibility(): StatsVisibility {
+    const a = this.agent;
+    return {
+      showTools: a.showTools,
+      showTurns: a.showTurns,
+      showInput: a.showInput,
+      showOutput: a.showOutput,
+      showContext: a.showContext,
+      showCost: a.showCost,
+      showTime: a.showTime,
+      showModel: a.widgetShowModel,
+      showThinking: a.widgetShowThinking,
     };
   }
 
@@ -254,6 +284,11 @@ export class ConfigStore {
       providers: { ...base.providers, ...session.providers },
       models: { ...base.models, ...session.models },
     };
+  }
+
+  /** Effective Workflow endpoints: named targets merged project-over-global, plus the default. */
+  get workflows(): SubagentsConfig["workflows"] {
+    return this.config.workflows;
   }
 
   get sessionDefaultModel(): string | null {
@@ -428,6 +463,8 @@ export class ConfigStore {
         this.setAgentLayerEntry("agentStatusLimit", canonicalAgentStatusLimit(limit), "global");
       },
       setShowAgentColors: (enabled: boolean) => this.setAgentLayerEntry("showAgentColors", enabled, "global"),
+      setCompactToolCalls: (enabled: boolean) => this.setAgentLayerEntry("compactToolCalls", enabled, "global"),
+      setUngroupedTools: (names: readonly string[]) => this.setAgentLayerEntry("ungroupedTools", [...names], "global"),
     },
     widget: {
       setCompact: (enabled: boolean): void => {
@@ -460,6 +497,10 @@ export class ConfigStore {
       setShowThinking: (enabled: boolean): void => {
         this.setAgentLayerEntry("widgetShowThinking", enabled, "global");
         this.syncWidgetStatsVisibility();
+      },
+      setShowBashPrograms: (enabled: boolean): void => {
+        this.setAgentLayerEntry("widgetShowBashPrograms", enabled, "global");
+        this.syncWidgetSettings();
       },
       setNavHint: (enabled: boolean): void => {
         this.setAgentLayerEntry("widgetNavHint", enabled, "global");
@@ -749,6 +790,7 @@ export class ConfigStore {
     w.setMaxLinesCompact(a.widgetMaxLinesCompact);
 
     w.setNavHint(a.widgetNavHint);
+    w.setShowBashPrograms(a.widgetShowBashPrograms);
     w.setFinishedRetentionMinutes(a.finishedRetentionMinutes);
     w.setModelDisplayStyle(a.modelDisplayStyle);
     w.setStatusBarFormat(a.statusBarFormat);
@@ -756,20 +798,7 @@ export class ConfigStore {
   }
 
   private syncWidgetStatsVisibility(): void {
-    const w = this.widget;
-    if (!w) return;
-    const a = this.agent;
-    w.setStatsVisibility({
-      showTools: a.showTools,
-      showTurns: a.showTurns,
-      showInput: a.showInput,
-      showOutput: a.showOutput,
-      showContext: a.showContext,
-      showCost: a.showCost,
-      showTime: a.showTime,
-      showModel: a.widgetShowModel,
-      showThinking: a.widgetShowThinking,
-    });
+    this.widget?.setStatsVisibility(this.statsVisibility);
   }
 
   private setAgentVisibility(

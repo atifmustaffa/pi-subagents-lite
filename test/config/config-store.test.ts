@@ -135,8 +135,6 @@ describe("ConfigStore override layers", () => {
     expect(store.hasGlobalModelKey("Explore")).toBe(false);
     expect(store.hasProjectModelKey("Explore")).toBe(true);
     expect(store.hasProjectModelKey("default")).toBe(false);
-    expect(store.projectConcurrency).toEqual({});
-    expect(store.sessionConcurrency).toEqual({});
   });
 
   it("reports per-level model settings (model family or per-type key) for clear availability", () => {
@@ -396,6 +394,87 @@ describe("ConfigStore override layers", () => {
     expect(saves).toHaveLength(2);
     expect(saves[0].config.agent).toEqual({ graceTurns: 7 });
     expect(saves[1].config.agent).toEqual({});
+  });
+
+  // Endpoint configuration is not model state: clear-all reaches layer.agent and nothing else, so a
+  // saved Workflow section - the flip, names, URLs, keys and the default - comes back out of every
+  // level intact.
+  const WORKFLOWS_GLOBAL = {
+    enabled: true,
+    endpoints: { "anagen-x.local": { url: "http://localhost:4001", apiKey: "global-key" } },
+    defaultEndpoint: "anagen-x.local",
+  };
+  const WORKFLOWS_PROJECT = { endpoints: { "anagen-x.local": { url: "http://localhost:4101" } } };
+  // The project URL wins over the global one, the global key and default are inherited (ADR-0008).
+  const WORKFLOWS_EFFECTIVE = {
+    enabled: true,
+    endpoints: { "anagen-x.local": { url: "http://localhost:4101", apiKey: "global-key" } },
+    defaultEndpoint: "anagen-x.local",
+  };
+
+  it("clearAllModelOverrides at global clears global model keys and keeps both Workflow layers", () => {
+    const { io, saves, global, project } = memIO({
+      global: { agent: { default: "g/default", Explore: "g/explore", graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL },
+      project: { agent: { default: "p/default" }, workflows: WORKFLOWS_PROJECT },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+
+    store.mutate.agent.clearAllModelOverrides("global");
+
+    expect(saves).toEqual([{ layer: "global", config: { agent: { graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL } }]);
+    expect(global()).toEqual({ agent: { graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL });
+    expect(project()).toEqual({ agent: { default: "p/default" }, workflows: WORKFLOWS_PROJECT });
+    expect(store.workflows).toEqual(WORKFLOWS_EFFECTIVE);
+    expect(store.hasGlobalModelSettings).toBe(false);
+    expect(store.agentConfigSnapshot().default).toBe("p/default");
+    expect(store.agentConfigSnapshot().Explore).toBeUndefined();
+    expect(store.agentConfigSnapshot().graceTurns).toBe(7);
+  });
+
+  it("clearAllModelOverrides at project clears project model keys and keeps both Workflow layers", () => {
+    const { io, saves, global } = memIO({
+      global: { agent: { default: "g/default", Explore: "g/explore", graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL },
+      project: { agent: { default: "p/default" }, workflows: WORKFLOWS_PROJECT },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+
+    store.mutate.agent.clearAllModelOverrides("project");
+
+    expect(saves).toEqual([{ layer: "project", config: { agent: {}, workflows: WORKFLOWS_PROJECT } }]);
+    expect(global()).toEqual({
+      agent: { default: "g/default", Explore: "g/explore", graceTurns: 7 },
+      workflows: WORKFLOWS_GLOBAL,
+    });
+    expect(store.workflows).toEqual(WORKFLOWS_EFFECTIVE);
+    expect(store.hasProjectModelSettings).toBe(false);
+    expect(store.agentConfigSnapshot().default).toBe("g/default");
+    expect(store.agentConfigSnapshot().Explore).toBe("g/explore");
+  });
+
+  it("clearAllModelOverrides at all levels clears every model key and keeps both Workflow layers", () => {
+    const { io, saves, global, project } = memIO({
+      global: { agent: { default: "g/default", Explore: "g/explore", graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL },
+      project: { agent: { default: "p/default" }, workflows: WORKFLOWS_PROJECT },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.session.setOverride("Explore", "s/explore");
+
+    store.mutate.agent.clearAllModelOverrides("all");
+
+    expect(saves).toEqual([
+      { layer: "global", config: { agent: { graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL } },
+      { layer: "project", config: { agent: {}, workflows: WORKFLOWS_PROJECT } },
+    ]);
+    expect(global()).toEqual({ agent: { graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL });
+    expect(project()).toEqual({ agent: {}, workflows: WORKFLOWS_PROJECT });
+    expect(store.workflows).toEqual(WORKFLOWS_EFFECTIVE);
+    expect(store.sessionModelOverride("Explore")).toBeNull();
+    expect(store.agentConfigSnapshot().default).toBeNull();
+    expect(store.agentConfigSnapshot().Explore).toBeUndefined();
+    expect(store.agentConfigSnapshot().graceTurns).toBe(7);
   });
 
   it("clear-all at all levels skips the project layer when it is not offered", () => {
@@ -723,22 +802,14 @@ describe("ConfigStore model-override clearing", () => {
 /* ------------------------------------------------------------------ */
 
 describe("ConfigStore agent properties", () => {
-  it("boolean properties default correctly", () => {
+  it("bakes defaults for generic agent properties", () => {
     const store = new ConfigStore(minimalIO());
     expect(store.agent.includeContextFiles).toBe(true);
     expect(store.agent.loadSkillsImplicitly).toBe(true);
     expect(store.agent.loadExtensionsImplicitly).toBe(true);
     expect(store.agent.loadToolsImplicitly).toBe(true);
     expect(store.agent.disableDefaultAgents).toBe(false);
-  });
-
-  it("string property defaults to 'replace'", () => {
-    const store = new ConfigStore(minimalIO());
     expect(store.agent.systemPromptMode).toBe("replace");
-  });
-
-  it("optional properties default to undefined", () => {
-    const store = new ConfigStore(memIO().io);
     expect(store.agent.defaultThinking).toBeUndefined();
     expect(store.agent.defaultMaxTurns).toBeUndefined();
   });
@@ -806,8 +877,6 @@ describe("ConfigStore agent properties", () => {
     store.mutate.agent.setDefaultMaxTurns(undefined);
     expect(store.agent.defaultThinking).toBeUndefined();
     expect(store.agent.defaultMaxTurns).toBeUndefined();
-    expect(store.agentConfigSnapshot().defaultThinking).toBeUndefined();
-    expect(store.agentConfigSnapshot().defaultMaxTurns).toBeUndefined();
   });
 
   it("clearAllModelOverrides preserves all non-model agent properties", () => {
@@ -990,18 +1059,10 @@ describe("AgentStatus settled limit resolution", () => {
     expect(saves[0].config.agent!.agentStatusLimit).toBe(15);
   });
 
-  it("setAgentStatusLimit(0) stores 0, resolving to auto", () => {
-    const { io, saves } = memIO();
-    const store = new ConfigStore(io);
-    store.mutate.agent.setAgentStatusLimit(0);
-    expect(store.agent.agentStatusLimit).toBe(8);
-    expect(saves[0].config.agent!.agentStatusLimit).toBe(0);
-  });
-
   it("setAgentStatusLimit clamps values below 1 to 0 (auto)", () => {
     // Fractional limits (menu allows decimals) are not a meaningful stored state:
     // 0 is the canonical auto marker, matching the menu's "0" display.
-    for (const belowOne of [-3, 0.5]) {
+    for (const belowOne of [0, -3, 0.5]) {
       const { io, saves } = memIO();
       const store = new ConfigStore(io);
       store.mutate.agent.setAgentStatusLimit(belowOne);
@@ -1017,6 +1078,75 @@ describe("AgentStatus settled limit resolution", () => {
     const store = new ConfigStore(io);
     store.mutate.agent.clearAllModelOverrides();
     expect(store.agentConfigSnapshot().agentStatusLimit).toBe(12);
+    expect(store.agentConfigSnapshot().Explore).toBeUndefined();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  Compact conversation viewer preferences (global-only keys)         */
+/* ------------------------------------------------------------------ */
+
+describe("ConfigStore compact conversation viewer preferences", () => {
+  it("defaults compact tool calls on and ungrouped tools to the shipped exclusions", () => {
+    const store = new ConfigStore(minimalIO());
+    expect(store.agent.compactToolCalls).toBe(true);
+    expect(store.agent.ungroupedTools).toEqual([
+      "write",
+      "edit",
+      "replace",
+      "bash",
+      "codemode",
+      "Agent",
+      "StopAgent",
+      "MessageAgent",
+    ]);
+  });
+
+  it("keeps the normal viewer for an explicit compactToolCalls: false", () => {
+    const { io } = memIO({ global: { agent: { compactToolCalls: false } } });
+    expect(new ConfigStore(io).agent.compactToolCalls).toBe(false);
+  });
+
+  it("reads an explicit empty ungrouped list as no exclusions, not as the defaults", () => {
+    const { io } = memIO({ global: { agent: { ungroupedTools: [] } } });
+    expect(new ConfigStore(io).agent.ungroupedTools).toEqual([]);
+  });
+
+  it("setCompactToolCalls persists to the global layer", () => {
+    const { io, saves, global } = memIO();
+    const store = new ConfigStore(io);
+    store.mutate.agent.setCompactToolCalls(true);
+    expect(store.agent.compactToolCalls).toBe(true);
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("global");
+    expect(global().agent!.compactToolCalls).toBe(true);
+    expect(new ConfigStore(io).agent.compactToolCalls).toBe(true); // a fresh store, i.e. a restart
+    store.mutate.agent.setCompactToolCalls(false);
+    expect(global().agent!.compactToolCalls).toBe(false);
+    expect(new ConfigStore(io).agent.compactToolCalls).toBe(false);
+  });
+
+  it("setUngroupedTools persists the name list, an empty list included, and reload keeps it", () => {
+    const { io, global } = memIO();
+    const store = new ConfigStore(io);
+    store.mutate.agent.setUngroupedTools(["Read", "my_custom_tool"]);
+    expect(store.agent.ungroupedTools).toEqual(["Read", "my_custom_tool"]);
+    expect(global().agent!.ungroupedTools).toEqual(["Read", "my_custom_tool"]);
+    expect(new ConfigStore(io).agent.ungroupedTools).toEqual(["Read", "my_custom_tool"]);
+
+    store.mutate.agent.setUngroupedTools([]);
+    expect(global().agent!.ungroupedTools).toEqual([]);
+    expect(new ConfigStore(io).agent.ungroupedTools).toEqual([]);
+  });
+
+  it("survives clearAllModelOverrides (dedicated non-model key test)", () => {
+    const { io } = memIO({
+      global: { agent: { default: "g", Explore: "g/explore", compactToolCalls: false, ungroupedTools: ["read"] } },
+    });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearAllModelOverrides();
+    expect(store.agent.compactToolCalls).toBe(false);
+    expect(store.agent.ungroupedTools).toEqual(["read"]);
     expect(store.agentConfigSnapshot().Explore).toBeUndefined();
   });
 });

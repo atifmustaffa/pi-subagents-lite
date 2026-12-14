@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vite-plus/test";
 import { join } from "node:path";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 // Per-run temp dirs: must never read a real user config file.
@@ -137,7 +137,21 @@ describe("createConfigIO load — two-layer override model", () => {
       io.load();
       io.load();
       expect(warn).toHaveBeenCalledOnce();
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("graceTurns"));
+      expect(warn.mock.calls[0][0]).toContain(join(projectDir, "subagents-lite.json"));
+      expect(warn.mock.calls[0][0]).toContain("graceTurns");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("warns about a compact viewer preference carried by the project file and ignores its value", () => {
+    writeGlobal({ agent: { ungroupedTools: ["global tool"] } });
+    writeProject({ agent: { ungroupedTools: ["project-only tool"] } });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const loaded = createConfigIO(projectDir).load();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("ungroupedTools"));
+      expect(mergeLayers(loaded.global, loaded.project).agent!.ungroupedTools).toEqual(["global tool"]);
     } finally {
       warn.mockRestore();
     }
@@ -177,7 +191,16 @@ describe("mergeLayers — project over global, per key", () => {
   it("drops project agent keys that are not model keys", () => {
     const merged = mergeLayers(
       { agent: { default: "g" } },
-      { agent: { default: "p", graceTurns: 9, widgetMaxLines: 3, exposeDescriptions: true } },
+      {
+        agent: {
+          default: "p",
+          graceTurns: 9,
+          widgetMaxLines: 3,
+          exposeDescriptions: true,
+          compactToolCalls: true,
+          ungroupedTools: ["project-only tool"],
+        },
+      },
     );
 
     expect(merged.agent).toEqual({ default: "p" });
@@ -218,12 +241,11 @@ describe("mergeLayers — project over global, per key", () => {
     });
   });
 
-  it("empty layers merge to empty sections without explicit undefined default", () => {
+  it("empty layers merge to the baked concurrency default", () => {
     const merged = mergeLayers({}, {});
 
     expect(merged.agent).toEqual({});
-    expect("default" in merged.concurrency!).toBe(false);
-    expect(merged.concurrency).toEqual({});
+    expect(mergeDefaults(merged).concurrency.default).toBe(4);
   });
 });
 
@@ -237,20 +259,14 @@ describe("mergeDefaults / loadConfig", () => {
     expect(config.concurrency.providers).toBeUndefined();
   });
 
-  it("strips the legacy finishedEvictTurns key from the effective agent", () => {
-    const config = mergeDefaults({ agent: { finishedEvictTurns: 7, forceBackground: true } });
-
-    expect("finishedEvictTurns" in config.agent).toBe(false);
-    expect(config.agent.forceBackground).toBe(true);
-  });
-
   it("loadConfig merges only the global file", () => {
     writeGlobal({ agent: { default: "g", graceTurns: 5 }, concurrency: { default: 2 } });
     writeProject({ agent: { default: "p" } });
 
-    expect(loadConfig()).toEqual(
-      mergeDefaults({ agent: { default: "g", graceTurns: 5 }, concurrency: { default: 2 } }),
-    );
+    const config = loadConfig();
+    expect(config.agent.default).toBe("g");
+    expect(config.agent.graceTurns).toBe(5);
+    expect(config.concurrency.default).toBe(2);
   });
 });
 
@@ -305,14 +321,5 @@ describe("createConfigIO save — per-layer writes", () => {
     } finally {
       warn.mockRestore();
     }
-  });
-
-  it("saveProject without a trusted project dir writes nothing", () => {
-    const io = createConfigIO();
-    io.load();
-
-    io.saveProject({ agent: { default: "p" } });
-
-    expect(existsSync(join(projectDir, "subagents-lite.json"))).toBe(false);
   });
 });

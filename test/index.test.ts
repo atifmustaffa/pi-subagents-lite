@@ -4,13 +4,15 @@
  * Full integration testing is manual via pi TUI.
  */
 
-import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from "vite-plus/test";
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, afterAll, type Mock } from "vite-plus/test";
 import { createMockExtensionAPI, fakeCtx, loadExtension, shellMock, type MockExtensionAPI } from "./fixtures";
 import type { CustomToolCallEvent } from "@earendil-works/pi-coding-agent";
 import type { ResolveModelOptions } from "../src/models/model-precedence.js";
 import { registerAgentTool } from "../src/registration.js";
+import { getManager } from "../src/shell.js";
 import { withSubagentParent } from "../src/agents/subagent-context.js";
 import { asExtensionAPI } from "./pi-boundaries.js";
+import type { SpawnCoordinator } from "../src/spawn/spawn-coordinator.js";
 
 vi.mock("@earendil-works/pi-coding-agent", () => ({
   DynamicBorder: class {},
@@ -82,23 +84,18 @@ vi.mock("../src/models/model-precedence.js", () => ({
   resolveModel: vi.fn((opts: ResolveModelOptions) => opts?.parentModelId ?? ""),
 }));
 
-vi.mock("../src/agents/agent-types.js", async () => {
-  const actual = await vi.importActual<typeof import("../src/agents/agent-types.js")>("../src/agents/agent-types.js");
-  return {
-    resolveType: vi.fn((name: string) => ({ kind: "resolved", key: name })),
-    getConfig: vi.fn(() => ({ displayName: "unknown" })),
-    getAgentConfig: vi.fn(() => ({})),
-    registerAgents: vi.fn(),
-    getAllTypes: vi.fn(() => ["general-purpose", "Explore"]),
-    // The real pure formatter: the schema test pins src's listing format, not a hand copy.
-    formatAgentTypeDescriptions: actual.formatAgentTypeDescriptions,
-    // Only read by registration when exposeDescriptions is on; overridden per-test.
-    getVisibleAgentInfos: vi.fn(() => [
-      { name: "general-purpose", description: "General-purpose agent for complex, multi-step tasks" },
-      { name: "Explore", description: "Fast codebase exploration agent (read-only)" },
-    ]),
-  };
-});
+vi.mock("../src/agents/agent-types.js", () => ({
+  resolveType: vi.fn((name: string) => ({ kind: "resolved", key: name })),
+  getConfig: vi.fn(() => ({ displayName: "unknown" })),
+  getAgentConfig: vi.fn(() => ({})),
+  registerAgents: vi.fn(),
+  getAllTypes: vi.fn(() => ["general-purpose", "Explore"]),
+  // Only read by registration when exposeDescriptions is on; overridden per-test.
+  getVisibleAgentInfos: vi.fn(() => [
+    { name: "general-purpose", description: "General-purpose agent for complex, multi-step tasks" },
+    { name: "Explore", description: "Fast codebase exploration agent (read-only)" },
+  ]),
+}));
 
 vi.mock("../src/agents/agent-discovery.js", () => ({
   scanAgentFilesInDir: vi.fn().mockResolvedValue([]),
@@ -155,6 +152,8 @@ const { mutableStore } = vi.hoisted(() => ({
       exposeDescriptions: false,
       showCompletionCards: true,
     },
+    // The Workflow tool is registered only when a file turns it on; a flip needs a pi restart.
+    workflows: { enabled: false },
     modelFor: () => "anthropic/claude-sonnet-4-6",
   },
 }));
@@ -198,16 +197,11 @@ beforeAll(async () => {
 describe("Agent tool schema — minimal", () => {
   const agentTool = () => findTool(api, "Agent");
 
-  it("has a dot description (strict gateways require one)", () => {
+  it("has a dot description and no prompt snippet or guidelines", () => {
     expect(agentTool()).toBeDefined();
+    // Strict gateways reject a tool with no description.
     expect(agentTool()!.description).toBe(".");
-  });
-
-  it("has no promptSnippet", () => {
     expect(agentTool()!.promptSnippet).toBeUndefined();
-  });
-
-  it("has no promptGuidelines", () => {
     expect(agentTool()!.promptGuidelines).toBeUndefined();
   });
 
@@ -252,8 +246,11 @@ describe("Agent tool agent param — exposeDescriptions", () => {
     const defaultDescription = getAgentDescription(findTool(api, "Agent")!);
     const exposedDescription = getAgentDescription(retoolWithDescriptions());
 
-    expect(typeof exposedDescription).toBe("string");
-    expect(exposedDescription).not.toBe(defaultDescription);
+    expect(defaultDescription).toBe("general-purpose,Explore");
+    expect(exposedDescription).toBe(
+      "Available agent types:\ngeneral-purpose: General-purpose agent for complex, multi-step tasks\n" +
+        "Explore: Fast codebase exploration agent (read-only)",
+    );
   });
 });
 
@@ -290,7 +287,11 @@ describe("tool registration", () => {
     expect(names).toEqual(["Agent", "StopAgent", "ContinueAgent", "MessageAgent", "AgentStatus"]);
   });
 
-  it("registers every tool with the dot description", () => {
+  it("registers no Workflow tool while workflows are off", () => {
+    expect(findTool(api, "Workflow")).toBeUndefined();
+  });
+
+  it("registers the subagent tools with the dot description", () => {
     for (const toolName of ["Agent", "StopAgent", "ContinueAgent", "MessageAgent", "AgentStatus"]) {
       expect(findTool(api, toolName)!.description).toBe(".");
     }
@@ -308,6 +309,26 @@ describe("tool registration", () => {
     expect(tool.parameters.required).toEqual(["agent_id", "message"]);
     expect(tool.promptSnippet).toBeUndefined();
     expect(tool.promptGuidelines).toBeUndefined();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  Workflow tool — the niche flip                                    */
+/* ------------------------------------------------------------------ */
+
+describe("workflow tool registration — workflows.enabled", () => {
+  it("registers the Workflow tool once a file turns it on", async () => {
+    mutableStore.workflows.enabled = true;
+    try {
+      vi.resetModules();
+      const onApi = createMockExtensionAPI();
+      await loadExtension(onApi.api);
+
+      expect(onApi.tools.map((tool) => tool.name)).toContain("Workflow");
+    } finally {
+      mutableStore.workflows.enabled = false;
+      vi.resetModules();
+    }
   });
 });
 
@@ -354,8 +375,7 @@ describe("tool_call listener — guards", () => {
 
     const result = await toolCallHandler()!(event, ctx);
 
-    expect(event.input.model).toBeDefined();
-    expect(typeof event.input.model).toBe("string");
+    expect(event.input.model).toBe("anthropic/claude-sonnet-4-6");
     expect(result).toBeUndefined();
   });
 });
@@ -376,16 +396,61 @@ describe("command registration", () => {
 /* ------------------------------------------------------------------ */
 
 describe("event listener registration", () => {
-  it("registers tool_call listener", () => {
-    expect(api.listeners.some((l) => l.event === "tool_call")).toBe(true);
+  it("registers the extension's listeners", () => {
+    expect(api.listeners.map((l) => l.event)).toEqual(
+      expect.arrayContaining(["tool_call", "session_start", "session_shutdown", "session_compact"]),
+    );
+  });
+});
+
+describe("session_compact clears completed agents", () => {
+  const record = (id: string, status: string) => ({ id, lifecycle: { status } });
+  const compact = async () =>
+    api.listeners.find((l) => l.event === "session_compact")!.handler({ type: "session_compact" }, fakeCtx());
+
+  const setCoordinator = async (c: Partial<SpawnCoordinator>) =>
+    (await import("../src/shell.js")).setCoordinator(c as SpawnCoordinator);
+
+  afterEach(async () => {
+    await setCoordinator({ spawn: vi.fn() });
   });
 
-  it("registers session_start listener", () => {
-    expect(api.listeners.some((l) => l.event === "session_start")).toBe(true);
+  it("clears completed records only, like /agents → Clear done", async () => {
+    await setCoordinator({ hasPendingNudge: () => false });
+    const manager = getManager() as unknown as { listAgents: Mock; clear: Mock };
+    manager.clear = vi.fn();
+    manager.listAgents.mockReturnValue(
+      ["completed", "running", "queued", "stopped", "error", "aborted", "turn_limited"].map((s, i) =>
+        record(`a${i}`, s),
+      ),
+    );
+    await compact();
+    expect(manager.clear.mock.calls).toEqual([["a0"]]);
+    manager.listAgents.mockReturnValue([]);
   });
 
-  it("registers session_shutdown listener", () => {
-    expect(api.listeners.some((l) => l.event === "session_shutdown")).toBe(true);
+  it("keeps a completed record until its report has been delivered, so the main agent can still resume it", async () => {
+    await setCoordinator({ hasPendingNudge: (id: string) => id === "a1" });
+    const manager = getManager() as unknown as { listAgents: Mock; clear: Mock };
+    manager.clear = vi.fn();
+    manager.listAgents.mockReturnValue([record("a0", "completed"), record("a1", "completed")]);
+    await compact();
+    expect(manager.clear.mock.calls).toEqual([["a0"]]);
+    manager.listAgents.mockReturnValue([]);
+  });
+
+  it("does nothing without a manager", async () => {
+    const shell = await import("../src/shell.js");
+    const spy = vi.spyOn(shell, "getManager").mockReturnValue(null as never);
+    await expect(compact()).resolves.toBeUndefined();
+    spy.mockRestore();
+  });
+
+  it("is not registered in a child session's extension load", async () => {
+    const childApi = createMockExtensionAPI();
+    const parent = { pi: asExtensionAPI(childApi.api), ctx: fakeCtx() };
+    await withSubagentParent(parent, () => loadExtension(childApi.api));
+    expect(childApi.listeners.map((l) => l.event)).not.toContain("session_compact");
   });
 });
 
@@ -530,7 +595,7 @@ describe("Agent renderResult — context.isError override", () => {
     mockRenderAgentToolResult.mockReset();
   });
 
-  it("passes context.isError true to renderAgentToolResult when result has no isError", () => {
+  it("passes context.isError through to renderAgentToolResult", () => {
     const tool = findTool(api, "Agent");
     expect(tool?.renderResult).toBeDefined();
 
@@ -539,29 +604,11 @@ describe("Agent renderResult — context.isError override", () => {
       content: [{ type: "text", text: "some output" }],
       details: { type: "builder" },
     };
-    const context = { isError: true };
 
-    tool!.renderResult!(result, { expanded: false }, {}, context);
-
-    expect(mockRenderAgentToolResult).toHaveBeenCalledTimes(1);
-    const passedResult = mockRenderAgentToolResult.mock.calls[0][0];
-    expect(passedResult.isError).toBe(true);
-  });
-
-  it("passes context.isError false to renderAgentToolResult when result has no isError", () => {
-    const tool = findTool(api, "Agent");
-
-    const result = {
-      content: [{ type: "text", text: "some output" }],
-      details: { type: "builder" },
-    };
-    const context = { isError: false };
-
-    tool!.renderResult!(result, { expanded: false }, {}, context);
+    tool!.renderResult!(result, { expanded: false }, {}, { isError: true });
 
     expect(mockRenderAgentToolResult).toHaveBeenCalledTimes(1);
-    const passedResult = mockRenderAgentToolResult.mock.calls[0][0];
-    expect(passedResult.isError).toBe(false);
+    expect(mockRenderAgentToolResult.mock.calls[0][0].isError).toBe(true);
   });
 
   it("defaults isError to false when context is missing", () => {
@@ -575,7 +622,6 @@ describe("Agent renderResult — context.isError override", () => {
     tool!.renderResult!(result, { expanded: false }, {});
 
     expect(mockRenderAgentToolResult).toHaveBeenCalledTimes(1);
-    const passedResult = mockRenderAgentToolResult.mock.calls[0][0];
-    expect(passedResult.isError).toBe(false);
+    expect(mockRenderAgentToolResult.mock.calls[0][0].isError).toBe(false);
   });
 });

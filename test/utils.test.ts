@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   errorMessage,
   findModelInRegistry,
+  firstPromptLine,
   isUnsafeName,
   isSymlink,
   parseModelKey,
@@ -14,6 +15,21 @@ import {
 } from "../src/utils.js";
 import { tempDirFixture } from "./fixtures";
 import type { Api, Model } from "@earendil-works/pi-ai";
+
+/* ------------------------------------------------------------------ */
+/*  firstPromptLine                                                   */
+/* ------------------------------------------------------------------ */
+
+describe("firstPromptLine", () => {
+  it("takes the first line that has content, untrimmed", () => {
+    expect(firstPromptLine("\n  \n  Audit the diff  \nsecond line")).toBe("  Audit the diff  ");
+  });
+
+  it("is empty when no line has content", () => {
+    expect(firstPromptLine("\n   \n")).toBe("");
+    expect(firstPromptLine("")).toBe("");
+  });
+});
 
 /* ------------------------------------------------------------------ */
 /*  isUnsafeName                                                      */
@@ -299,6 +315,13 @@ describe("resolveRequestedModel", () => {
 });
 
 describe("summarizeToolArgs", () => {
+  it("keeps whole values when full is asked for, except a heredoc body", () => {
+    const long = "y".repeat(500);
+    expect(summarizeToolArgs("custom", { note: long }, { full: true })).toBe(`(${JSON.stringify(long)})`);
+    expect(summarizeToolArgs("bash", { command: "cat <<EOF\nline\nEOF" }, { full: true })).toBe('("cat")');
+    expect(summarizeToolArgs("bash", { command: long })).not.toBe(`(${JSON.stringify(long)})`); // collapsed cuts
+  });
+
   it("returns empty string for no or empty args", () => {
     expect(summarizeToolArgs("read", undefined)).toBe("");
     expect(summarizeToolArgs("read", {})).toBe("");

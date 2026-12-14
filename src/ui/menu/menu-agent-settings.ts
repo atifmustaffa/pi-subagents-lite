@@ -10,7 +10,7 @@
  */
 
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { SettingsList, SelectList, type SettingItem, type Component } from "@earendil-works/pi-tui";
+import { SettingsList, SelectList, Input, type SettingItem, type Component } from "@earendil-works/pi-tui";
 import { SEPARATOR_ID, buildSettingsListTheme, buildSelectListTheme, headerItem } from "./helpers.ts";
 import { createTargetSelectSubmenu } from "./submenus/target-select.ts";
 import { createNumericSubmenu } from "./submenus/numeric-input.ts";
@@ -149,7 +149,7 @@ export async function showSpawnOptionsMenu(ctx: ExtensionCommandContext): Promis
       label: "Completion cards",
       currentValue: store.agent.showCompletionCards ? "ON" : "OFF",
       values: ["ON", "OFF"],
-      description: "Show background-agent completion cards in the transcript; turn OFF to hide them.",
+      description: "Show subagent and Workflow run completion cards in the transcript; turn OFF to hide them.",
     },
     {
       id: "showAgentColors",
@@ -164,6 +164,36 @@ export async function showSpawnOptionsMenu(ctx: ExtensionCommandContext): Promis
       currentValue: store.agent.statusBarFormat,
       values: ["full", "compact"],
       description: "Status bar format: full (Agents: N active · M done) or compact (N MΣ).",
+    },
+    {
+      id: "compactToolCalls",
+      label: "Compact tool calls",
+      currentValue: store.agent.compactToolCalls ? "ON" : "OFF",
+      values: ["ON", "OFF"],
+      description:
+        "Summarize runs of adjacent tool calls in the conversation viewer. Applies when the viewer opens; ON also lists the Ungrouped tools row.",
+    },
+    {
+      id: "ungroupedTools",
+      label: "Ungrouped tools",
+      currentValue: store.agent.ungroupedTools.join(", "),
+      submenu: (currentValue, done) => {
+        const input = new Input();
+        input.setValue(currentValue);
+        input.onSubmit = (value: string) => {
+          const names = value
+            .split(",")
+            .map((name) => name.trim())
+            .filter((name) => name !== "");
+          store.mutate.agent.setUngroupedTools(names);
+          ctx.ui.notify(`Ungrouped tools: ${names.length > 0 ? names.join(", ") : "(none)"}`, "info");
+          done(names.join(", "));
+        };
+        // Escape closes without a value, so SettingsList never fires onChange: the stored list stands.
+        input.onEscape = () => done();
+        return input;
+      },
+      description: "Comma-separated tools shown in full, splitting a run. Blank groups every tool call.",
     },
     // --- Tools ---
     { id: SEPARATOR_ID, label: " ", currentValue: "" },
@@ -218,6 +248,12 @@ export async function showSpawnOptionsMenu(ctx: ExtensionCommandContext): Promis
     },
   ];
 
+  /** The Ungrouped tools row means nothing while Compact tool calls is off, so it is not offered. */
+  const visibleItems = (theme: Theme): SettingItem[] => {
+    const items = buildItems(theme);
+    return store.agent.compactToolCalls ? items : items.filter((item) => item.id !== "ungroupedTools");
+  };
+
   const onChange = (id: string, newValue: string) => {
     switch (id) {
       case "forceBackground":
@@ -251,6 +287,13 @@ export async function showSpawnOptionsMenu(ctx: ExtensionCommandContext): Promis
         store.mutate.widget.setStatusBarFormat(newValue as "full" | "compact");
         ctx.ui.notify(`Status bar format: ${newValue}`, "info");
         break;
+      case "compactToolCalls":
+        store.mutate.agent.setCompactToolCalls(newValue === "ON");
+        ctx.ui.notify(`Compact tool calls ${newValue} (applies when the viewer opens)`, "info");
+        break;
+      case "ungroupedTools":
+        // Handled by its input submenu, not onChange
+        break;
       case "outputTranscript":
         store.mutate.agent.setOutputTranscript(newValue === "ON");
         ctx.ui.notify(`Output transcript set to ${newValue}`, "info");
@@ -265,17 +308,21 @@ export async function showSpawnOptionsMenu(ctx: ExtensionCommandContext): Promis
   let rebuild: ((items: SettingItem[]) => void) | undefined;
 
   await ctx.ui.custom((_tui, theme, _kb, done) => {
-    const items = buildItems(theme);
-    const triggerRebuild = () => rebuild?.(buildItems(theme));
+    let items = visibleItems(theme);
+    const triggerRebuild = () => {
+      items = visibleItems(theme);
+      rebuild?.(items);
+    };
     const settingsList = new SettingsList(
       items,
       10,
       buildSettingsListTheme(theme),
       (id, newValue) => {
         onChange(id, newValue);
-        // Submenu-driven rows rebuild to refresh value + provenance tag; toggle
-        // rows update in place via SettingsList (a rebuild would reset the cursor).
-        if (items.some((i) => i.id === id && i.submenu)) triggerRebuild();
+        // Submenu-driven rows rebuild to refresh value + provenance tag, and the compact
+        // toggle rebuilds to add or remove the Ungrouped tools row. The wrapper's rebuild
+        // keeps the cursor on the row it was on.
+        if (id === "compactToolCalls" || items.some((i) => i.id === id && i.submenu)) triggerRebuild();
       },
       () => done(undefined),
     );

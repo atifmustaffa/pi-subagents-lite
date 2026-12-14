@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `AgentStatus` now lists each agent on its own line with its `description` and `worktree_path`. `MessageAgent`'s unknown-agent report uses the same list.
+
+### Changed
+
+- Details collapse a finished turn into one row, leaving the turn in progress at full size. See `CONTEXT.md` → **Turn fold**.
+- Under **Compact tool calls**, a click no longer folds an individual call: summaries and headers fold instead. With it off, a click still folds that one call.
+- The details header now shows the same fields as the Agent card, filtered by the card's visibility. See `CONTEXT.md`.
+- Expanded `Agent` tool cards and settled completion cards render the answer as Markdown, stripped of terminal controls.
+
+### Fixed
+
+- A settled agent's card and details header keep the context percent captured at completion instead of re-reading its session.
+- Details close on **Escape** however they were opened; `/agents` no longer leaves the viewer ignoring that key. `q` still works.
+
+## [1.21.0] - 2026-12-04
+
+### Added
+
+- Expanding a background `Agent` card, by click or Ctrl+O, shows its model, thinking level, agent id and the prompt it was given.
+- The "Subagent Result" card expands and collapses on a left click, like tool rows; Ctrl+O still overrides a clicked card.
+
+### Fixed
+
+- Compacting the main session no longer drops a completed background agent whose report has not been delivered yet, so `MessageAgent` can still resume it.
+- The conversation viewer and a record's result/error text viewer now use the **whole terminal height**, so a short terminal keeps its footer on screen.
+- The conversation viewer's thinking toggle works in Kitty-keyboard-protocol terminals such as foot, follows `app.thinking.toggle` when rebound, and names the bound key in its footer.
+- A Subagent's `skills` and `preload_skills` can name a skill contributed by a configured **Pi package**, resolved wherever Pi finds it. See [frontmatter reference](README.md#frontmatter-reference).
+- An agent using `preload_skills` still sees its other skills listed.
+- A Subagent no longer receives skills from an **untrusted** project, matching how its [other project resources](README.md#worktree-paths-and-trust) are ignored.
+
+## [1.20.0] - 2026-11-24
+
+### Added
+
+- Main-session compaction now removes only completed subagents from `AgentStatus`, whether triggered automatically or by `/compact`, just like `/agents` → Clear done.
+- On Linux, the widget can show which programs a subagent's `bash` calls are running.
+  - `widgetShowBashPrograms` is off by default. Toggle it in `/agents` → Settings → Widget → Display → Show bash programs. See [widget activity](README.md#usage).
+- The conversation viewer shows a [live `codemode` trace](README.md#conversation-viewer-display) instead of escaped script text; expanding the call reveals the script and nested failures.
+- An experimental `Workflow` tool runs, watches and stops remote workflow runs from Pi the way `Agent` handles subagents. It is off by default, so Pi never registers it.
+
+### Changed
+
+- The package now requires **Pi 1.5.1 or later**.
+  - If you use an older Pi, upgrade it before updating the package. The previous minimum was `0.99.0`.
+- Agent details open in the same wide overlay from the widget's `Enter` key and `/agents`, without replacing the editor.
+- The conversation viewer scrolls and refreshes live text without copying the rendered history.
+- The `Completion cards` setting description now names both subagent and Workflow cards.
+
+### Fixed
+
+- Subagent completion notifications now prompt a follow-up turn even if they arrive during the parent's final response.
+- Pressing `Esc` preserves pending subagent completion notifications without restarting the interrupted turn.
+- Failed `Agent` calls now show the failure reason in the tool row.
+- Queued subagents can still start after an earlier subagent fails during startup.
+- The details view shows why a subagent failed even if it never opened a session.
+- `View result` and `View error` wrap long lines instead of truncating them.
+- The widget counts parallel tool calls correctly even when they start in the same millisecond.
+- The widget counts parallel `bash` calls as commands, not files.
+
+## [1.19.0] - 2026-11-15
+
+### Added
+
+- Compact conversation viewer (`/agents` > Settings > Agent behavior): **Compact tool calls** (on by default; switch it off for the ordinary viewer) summarizes each run of consecutive eligible tool calls, across turns, into one `N tools (name, name, …)` row on the pending background, and shows every other eligible call on a single status-colored row with no fill bar. While compact mode is on no tool result body is shown for any call, so a fresh install shows none until it is switched off, and every summary and displayed call row keeps the viewer's usual blank spacing row. **Ungrouped tools** (default `write, edit, replace, bash, codemode, Agent, StopAgent, MessageAgent`) names the tools that keep their normal call block minus the result body and split a run, and is listed only while compact is on.
+- The conversation viewer shows each tool call's run time (`Took 4.2s` once settled, `Elapsed 4.2s` while it runs, redrawn every second, nothing under 0.1s) and, in the ordinary presentation, the call's result as plain text under it: the first 3 rows, the last 3 for `bash`, plus a `... (N more lines, ctrl+o to expand)` hint naming the key you actually bound, and the whole result once expanded. It follows pi's global tool-output flag, and the viewer's expand key flips that flag, so pi's own tool rows in the chat behind the overlay change with it. Clicking a settled call expands that call alone, and any flip of pi's flag resets those per-call choices. Expanded, a tool pi has no renderer for shows its whole arguments instead of pi's 100-character collapsed preview.
+- The viewer footer names the tool-expansion toggle beside the thinking one: `C-o tools` by default, the key you actually bound to `app.tools.expand` when that is remapped (several bound keys shown joined)
+- Mouse interaction in the viewer (wheel scroll, click to expand) needs pi's fullscreen TUI: under `tuiMode: "regular"` the terminal reports no mouse events, so those gestures do nothing.
+- While pi's tool output is collapsed (`ctrl+o`), the agent's first reply line gets its own row on the `Subagent Result` card and on a foreground result row, cut to the terminal width and coloured alike.
+
+### Changed
+
+- Viewer call rows now read the way pi writes each of its own tools: `$ <command>` and `PS> <command>` with a ` (timeout Ns)` suffix, `read <path>:start-end` from `offset`/`limit`, `write <path>` and `edit <path>` with their content-line and edit counts
+- Rebuilding a settings list keeps the cursor on the row it was on instead of returning to the top, so a toggle that shows or hides another row leaves your place.
+
 ## [1.18.0] - 2026-11-03
 
 ### Added

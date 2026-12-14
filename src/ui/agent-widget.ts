@@ -5,20 +5,26 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { getSessionCtx } from "../shell.ts";
 import type { AgentManager } from "../agents/agent-manager.ts";
-import { formatWatchdogSummary } from "../status-note.ts";
-import type { AgentRecord, AgentLifecycle } from "../types.ts";
+import { finishedIconAndStatus } from "./status-line.ts";
+import type { AgentRecord } from "../types.ts";
 import type { Theme } from "./types.ts";
 import type { ModelThinkingPlacement } from "../config/types.ts";
 import { formatCost, getSessionContextPercent } from "../agents/usage.ts";
+import { createProcessProbe } from "../agents/process-probe.ts";
+import type { ProcessProbe } from "../agents/process-probe.ts";
 import {
   applyAgentColor,
   buildStatsParts,
   getDisplayName,
+  recordDisplayName,
   describeActivity,
   buildModelThinkingTag,
   resolveAgentModelThinking,
   buildMetadataLineParts,
-  statusIcon,
+  recordDescription,
+  recordStatsArgs,
+  workflowCurrentNode,
+  type BashActivity,
   type StatsVisibility,
 } from "./format.ts";
 import { agentColorAnsi } from "../agent-color.ts";
@@ -42,6 +48,9 @@ const WIDGET_REFRESH_INTERVAL = 80;
 
 /** Context statistics need not be recomputed for every spinner frame. */
 const CONTEXT_SAMPLE_MAX_AGE_MS = 500;
+
+/** A running bash call's process list is sampled at most this often (ms). */
+const BASH_SAMPLE_MAX_AGE_MS = 1000;
 
 /** Navigation freeze window: roster order is deferred while the user is actively navigating. */
 const NAV_FREEZE_MS = 2000;
@@ -84,6 +93,13 @@ interface ContextSample {
   percent: number | null;
 }
 
+/** Last process sample for one agent: when it was taken, which calls it describes, what it found. */
+interface BashSample {
+  at: number;
+  callKey: string;
+  programs: string[];
+}
+
 // ---- Re-exports from format.ts (backward compatibility) ----
 export { formatMs, buildStatsParts, getDisplayName, type StatsVisibility } from "./format.ts";
 export type { LiveView as AgentActivity } from "../types.ts";
@@ -123,6 +139,7 @@ export class AgentWidget {
   private lastWidgetLines: string[] | undefined;
   private hasAnimatedRows = false;
   private contextSamples = new WeakMap<AgentRecord, ContextSample>();
+  private bashSamples = new WeakMap<AgentRecord, BashSample>();
 
   /** Whether to use compact mode (1-line per agent). */
   private compactMode = false;
@@ -138,6 +155,9 @@ export class AgentWidget {
   private maxLinesCompact = Math.floor(DEFAULT_MAX_WIDGET_LINES / 2);
 
   private navHint = true;
+
+  /** Whether the activity line may name the programs a running `bash` call started. */
+  private showBashPrograms = false;
 
   private statusBarFormat: "full" | "compact" = "full";
 
@@ -175,6 +195,8 @@ export class AgentWidget {
   constructor(
     private manager: AgentManager,
     private getLiveView: (id: string) => LiveView | undefined,
+    /** Where the activity line learns what a `bash` call is running; null where the platform has no probe. */
+    private bashProbe: ProcessProbe | null = createProcessProbe() ?? null,
   ) {}
 
   setShowCost(enabled: boolean) {
@@ -210,6 +232,10 @@ export class AgentWidget {
 
   setNavHint(enabled: boolean) {
     this.navHint = enabled;
+  }
+
+  setShowBashPrograms(enabled: boolean) {
+    this.showBashPrograms = enabled;
   }
 
   setStatusBarFormat(format: "full" | "compact") {
@@ -473,18 +499,21 @@ export class AgentWidget {
     this.viewerOpen = open;
   }
 
+  /**
+   * Whether pi's editor has the keyboard, as far as this widget can tell. Anything unseen (no TUI,
+   * an overlay, no focused editor) answers no, so the input listener never steals a key from another
+   * component.
+   */
   isEditorFocused(): boolean {
-    // Overlays (ConversationViewer, model picker) → not focused.
-    if (this.tui?.hasOverlay?.()) return false;
-    // Menus (ctx.ui.select/confirm) replace the editor in editorContainer.
-    // Check if the focused component is the Editor via duck-typing:
-    // Editor is the only component with getText() + setText().
-    const focused = (this.tui as { focusedComponent?: unknown })?.focusedComponent;
-    if (focused == null) return true;
-    return (
-      typeof (focused as { getText?: unknown })?.getText === "function" &&
-      typeof (focused as { setText?: unknown })?.setText === "function"
-    );
+    const tui = this.tui;
+    if (!tui || tui.hasOverlay?.()) return false;
+    // Menus (ctx.ui.select/confirm) replace the editor in editorContainer, so check the focused
+    // component itself: the editor is the only one with getText() + setText().
+    const focused = (tui as { focusedComponent?: unknown }).focusedComponent as
+      | { getText?: unknown; setText?: unknown }
+      | null
+      | undefined;
+    return typeof focused?.getText === "function" && typeof focused.setText === "function";
   }
   /** Set the UI context (grabbed from first tool execution). */
   setUICtx(ctx: UICtx) {
@@ -498,6 +527,7 @@ export class AgentWidget {
       this.lastStatusText = undefined;
       this.lastWidgetLines = undefined;
       this.contextSamples = new WeakMap();
+      this.bashSamples = new WeakMap();
     }
   }
 
@@ -533,59 +563,16 @@ export class AgentWidget {
     return { running, queued, finished, hasRecords: allAgents.length > 0 };
   }
 
-  private finishedIconAndStatus(
-    lifecycle: AgentLifecycle,
-    error: string | undefined,
-    theme: Theme,
-    agentType?: string,
-  ): { icon: string; statusText: string } {
-    const icon = statusIcon(lifecycle.status, theme, agentType);
-    switch (lifecycle.status) {
-      case "completed":
-        return { icon, statusText: "" };
-      case "turn_limited":
-        return { icon, statusText: theme.fg("warning", " (turn limit)") };
-      case "stopped": {
-        const summary = formatWatchdogSummary(lifecycle);
-        return {
-          icon,
-          statusText: summary ? theme.fg("dim", ` stopped (${summary})`) : theme.fg("dim", " stopped"),
-        };
-      }
-      case "error": {
-        const errMsg = error ? `: ${error.slice(0, 60)}` : "";
-        return { icon, statusText: theme.fg("error", ` error${errMsg}`) };
-      }
-      default:
-        // aborted
-        return { icon, statusText: theme.fg("warning", " aborted") };
-    }
-  }
-
   private renderFinishedLine(a: AgentRecord, theme: Theme, _w: number): string {
-    const name = getDisplayName(a.display.type);
-    const { icon, statusText } = this.finishedIconAndStatus(a.lifecycle, a.error, theme, a.display.type || undefined);
+    const name = recordDisplayName(a, getDisplayName(a.display.type));
+    const { icon, statusText } = finishedIconAndStatus(a.lifecycle, a.error, theme, a.display.type || undefined);
 
-    const durationMs = (a.lifecycle.completedAt ?? Date.now()) - a.lifecycle.startedAt;
-    const statsParts = buildStatsParts(
-      {
-        toolUses: a.stats.toolUses,
-        turnCount: a.stats.turnCount,
-        maxTurns: a.stats.maxTurns,
-        input: a.stats.lifetimeUsage.input,
-        output: a.stats.lifetimeUsage.output,
-        contextPercent: a.stats.contextPercent ?? null,
-        compactions: a.stats.compactionCount,
-        cost: a.stats.lifetimeUsage.cost,
-        durationMs,
-      },
-      theme,
-      this.statsVisibility,
-    );
+    const statsParts = buildStatsParts(recordStatsArgs(a), theme, this.statsVisibility);
     const statsLine = statsParts.join("·");
     const tagPart = this.modelThinkingHeaderTag(a, theme);
 
-    return `${icon} ${theme.fg("dim", name)}${tagPart}  ${theme.fg("dim", a.display.description)}  ${wrapInDim(theme, statsLine)}${statusText}`;
+    const description = recordDescription(a);
+    return `${icon} ${theme.fg("dim", name)}${tagPart}  ${theme.fg("dim", description)}  ${wrapInDim(theme, statsLine)}${statusText}`;
   }
 
   /** Build the dim-styled model/thinking tag for the header line, or "" when it belongs on the metadata line. */
@@ -649,19 +636,72 @@ export class AgentWidget {
     }
   }
 
+  /**
+   * The `bash` part of the activity line: the programs the call started and the age of the oldest
+   * running call. Undefined with the setting off or without a probe, so the activity line stays as it
+   * read before this feature.
+   */
+  private bashActivity(agent: AgentRecord, activeTools: Map<string, string>): BashActivity | undefined {
+    if (!this.showBashPrograms || !this.bashProbe) return undefined;
+    const bashKeys = [...activeTools.entries()]
+      .filter(([, name]) => name === "bash")
+      .map(([key]) => key)
+      .sort();
+    if (bashKeys.length === 0) return undefined;
+    const started = bashKeys
+      .map((key) => this.manager.getToolStartedAt(agent.id, key))
+      .filter((at): at is number => at !== undefined);
+    return {
+      programs: this.sampleBashPrograms(agent, JSON.stringify(bashKeys)),
+      elapsedMs: started.length > 0 ? Date.now() - Math.min(...started) : undefined,
+    };
+  }
+
+  /**
+   * Programs the `bash` calls named by `callKey` started, sampled at most once a second while the
+   * widget repaints.
+   */
+  private sampleBashPrograms(agent: AgentRecord, callKey: string): string[] | undefined {
+    const probe = this.bashProbe;
+    if (!probe) return undefined;
+    // A sample belongs to the calls that were running when it was taken, so the tool-call ids identify
+    // it: a later call must not paint the programs of the call it replaced.
+    const now = Date.now();
+    const cached = this.bashSamples.get(agent);
+    // `now >= at` again because a clock stepped backwards would make every sample look fresh.
+    const current = cached && cached.callKey === callKey && now >= cached.at ? cached : undefined;
+    if (current && now - current.at < BASH_SAMPLE_MAX_AGE_MS) return current.programs;
+    // The session is absent until it is created and released when the agent is removed, so the id is
+    // read per sample rather than remembered. pi owns this object, so it is read the way
+    // sampleContextPercent reads its own foreign calls: a shape we do not recognise costs this part
+    // of the line, never the widget.
+    let sessionId: string | undefined;
+    try {
+      sessionId = agent.execution.session?.sessionManager.getSessionId();
+    } catch {
+      return current?.programs;
+    }
+    if (!sessionId) return current?.programs;
+    // Stamping the slot is what keeps samples from overlapping: a repaint while a sample is in flight
+    // sees a fresh stamp and keeps showing the programs of that call set. A failed read leaves that
+    // stamp and those programs, so a denied /proc read is retried once a second.
+    this.bashSamples.set(agent, { at: now, callKey, programs: current?.programs ?? [] });
+    void probe.runningPrograms(sessionId).then(
+      (programs) => {
+        // A result for calls that stopped running must not replace the slot the current calls
+        // stamped, or the next repaint starts a walk all over again.
+        if (this.bashSamples.get(agent)?.callKey === callKey) {
+          this.bashSamples.set(agent, { at: Date.now(), callKey, programs });
+        }
+      },
+      () => {},
+    );
+    return current?.programs;
+  }
+
   private buildStatsLine(agent: AgentRecord, theme: Theme): string {
     const parts = buildStatsParts(
-      {
-        toolUses: agent.stats.toolUses,
-        turnCount: agent.stats.turnCount,
-        maxTurns: agent.stats.maxTurns,
-        input: agent.stats.lifetimeUsage.input,
-        output: agent.stats.lifetimeUsage.output,
-        contextPercent: this.sampleContextPercent(agent),
-        compactions: agent.stats.compactionCount,
-        cost: agent.stats.lifetimeUsage.cost,
-        durationMs: Date.now() - agent.lifecycle.startedAt,
-      },
+      recordStatsArgs(agent, this.sampleContextPercent(agent)),
       theme,
       this.statsVisibility,
     );
@@ -701,6 +741,27 @@ export class AgentWidget {
     return blocks;
   }
 
+  /** A remote run has no live view, so its row carries what the run itself said: its current node
+   * and its note, else its newest progress line. Only the first non-empty line of the update fits
+   * the row. The row's header carries no id, so a run's management id reaches this row only when the
+   * note's first line names it. */
+  private runningActivity(a: AgentRecord, bg: LiveView | undefined): string {
+    if (a.workflow) {
+      const firstLine = (text: string | undefined) => text?.split("\n").find((line) => line.trim() !== "");
+      // The header already names the node, and a progress line repeats it as `build tool bash`.
+      // The latest typed item says only what the node is doing now.
+      const latest = a.workflow.items?.at(-1);
+      const produced =
+        latest?.type === "activity"
+          ? latest.activity
+          : latest?.type === "text" || latest?.type === "note"
+            ? latest.text
+            : undefined;
+      return firstLine(a.workflow.note) ?? produced ?? firstLine(a.workflow.progress?.at(-1)) ?? "thinking…";
+    }
+    return bg ? describeActivity(bg.activeTools, bg.responseText, this.bashActivity(a, bg.activeTools)) : "thinking…";
+  }
+
   /** Colored spinner frame for an agent: uses agent color when configured, else theme accent. */
   private coloredFrame(frame: string, agentType: string | undefined, theme: Theme): string {
     return applyAgentColor(frame, agentColorAnsi(agentType), () => theme.fg("accent", frame));
@@ -710,10 +771,13 @@ export class AgentWidget {
     const truncate = (line: string) => truncateToWidth(line, w);
     const blocks: RenderBlock[] = [];
     for (const a of running) {
-      const name = getDisplayName(a.display.type);
+      const current = a.workflow ? workflowCurrentNode(a.workflow) : undefined;
+      const name = a.workflow
+        ? `${a.workflow.name} ${current ?? "workflow"}`
+        : recordDisplayName(a, getDisplayName(a.display.type));
       const bg = this.getLiveView(a.id);
       const statsLine = this.buildStatsLine(a, theme);
-      const activity = bg ? describeActivity(bg.activeTools, bg.responseText) : "thinking…";
+      const activity = this.runningActivity(a, bg);
       const coloredFrame = this.coloredFrame(frame, a.display.type || undefined, theme);
 
       if (this.isCompact()) {
@@ -726,7 +790,7 @@ export class AgentWidget {
         const statsWidth = visibleWidth(`  ${statsLine}`);
         const availableForDesc = Math.max(0, w - fixedWidth - statsWidth);
 
-        const finalDesc = truncateToWidth(a.display.description, availableForDesc);
+        const finalDesc = truncateToWidth(recordDescription(a), availableForDesc);
 
         // Activity gets full text; truncate() will cut from the right if line exceeds width.
         const headerLine = `${fixedParts}${finalDesc}  ${statsLine}  ${theme.fg("dim", activity)}`.trimEnd();
@@ -741,7 +805,8 @@ export class AgentWidget {
         const fixedParts = `  ${coloredFrame} ${theme.bold(name)}${tagPart}    ${statsLine}`;
         const fixedWidth = visibleWidth(fixedParts);
         const availableWidth = w - fixedWidth;
-        const truncatedDesc = truncateToWidth(a.display.description, Math.max(0, availableWidth));
+        const description = recordDescription(a);
+        const truncatedDesc = truncateToWidth(description, Math.max(0, availableWidth));
         const headerLine = `  ${coloredFrame} ${theme.bold(name)}${tagPart}  ${truncatedDesc}  ${statsLine}`;
         const metadataLines: string[] = [];
         const line = this.buildMetadataLine(a, "  │ ", theme, truncate);
@@ -839,8 +904,8 @@ export class AgentWidget {
     return lines;
   }
 
-  private renderWidget(tui: TUI, theme: Theme): string[] {
-    const { running, queued, finished } = this.categorizeAgents();
+  private renderWidget(tui: TUI, theme: Theme, snapshot = this.categorizeAgents()): string[] {
+    const { running, queued, finished } = snapshot;
     this.hasAnimatedRows = false;
 
     const hasActive = running.length > 0 || queued.length > 0;
@@ -944,7 +1009,7 @@ export class AgentWidget {
     const truncate = (line: string) => truncateToWidth(line, w);
     const blocks: RenderBlock[] = [];
     for (const a of queued) {
-      const name = getDisplayName(a.display.type);
+      const name = recordDisplayName(a, getDisplayName(a.display.type));
       const desc = a.display.description;
       const header = `  ${theme.fg("muted", "◦")} ${theme.fg("dim", name)}  ${theme.fg("dim", desc)}`;
       blocks.push({ header: truncate(header), metadataLines: [] });
@@ -1047,7 +1112,8 @@ export class AgentWidget {
     }
     if (!this.uiCtx) return;
 
-    const { running, queued, finished, hasRecords } = this.categorizeAgents();
+    const snapshot = this.categorizeAgents();
+    const { running, queued, finished, hasRecords } = snapshot;
 
     if (!hasRecords) {
       // Zero records: the menu is empty — nothing to surface, clear both.
@@ -1106,7 +1172,7 @@ export class AgentWidget {
       const previous = this.lastWidgetLines;
       if ((running.length === 0 || !this.hasAnimatedRows) && this.tui && this.theme && previous) {
         try {
-          const lines = this.renderWidget(this.tui, this.theme);
+          const lines = this.renderWidget(this.tui, this.theme, snapshot);
           if (lines.length === previous.length && lines.every((line, i) => line === previous[i])) return;
         } catch {
           // Preflight is only an optimization; the component render boundary reports failures.
@@ -1132,5 +1198,6 @@ export class AgentWidget {
     this.lastStatusText = undefined;
     this.lastWidgetLines = undefined;
     this.contextSamples = new WeakMap();
+    this.bashSamples = new WeakMap();
   }
 }

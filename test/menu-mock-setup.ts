@@ -211,10 +211,10 @@ vi.mock("../src/ui/format.js", async () => {
   // in row labels instead of a hand-copied shape.
   const actual = await vi.importActual<typeof import("../src/ui/format.js")>("../src/ui/format.js");
   return {
+    ...actual,
     getDisplayName: vi.fn((t: string) => t),
     agentBulletPrefix: vi.fn(() => ""),
     agentColoredText: vi.fn((text: string) => text),
-    formatMs: actual.formatMs,
   };
 });
 
@@ -232,23 +232,10 @@ vi.mock("../src/config/config-io.js", async () => {
   };
 });
 
-vi.mock("../src/agents/tool-execution.js", () => ({
-  buildAgentDetails: vi.fn(() => ({})),
-  successResult: vi.fn((text: string, details?: Record<string, unknown>) => ({
-    content: [{ type: "text", text }],
-    details,
-  })),
-  errorResult: vi.fn((text: string, details?: Record<string, unknown>) => ({
-    content: [{ type: "text", text }],
-    isError: true,
-    details,
-  })),
-}));
-
 vi.mock("../src/shell.js", async () => {
   // Derive the getter defaults from src's real config constants (via the mocked
   // config-io module above) so menu tests pin src's defaults, not a hand copy.
-  const { DEFAULT_AGENT, DEFAULT_CONCURRENCY } = await import("../src/config/config-io.js");
+  const { DEFAULT_AGENT, DEFAULT_CONCURRENCY, DEFAULT_UNGROUPED_TOOLS } = await import("../src/config/config-io.js");
   const { resolveModel } = await import("../src/models/model-precedence.js");
   const {
     agentLayerHasModelSettings,
@@ -301,6 +288,9 @@ vi.mock("../src/shell.js", async () => {
         widgetShowThinking: a.widgetShowThinking !== false,
         widgetNavHint: a.widgetNavHint !== false,
         exposeDescriptions: a.exposeDescriptions === true,
+        widgetShowBashPrograms: a.widgetShowBashPrograms === true,
+        compactToolCalls: a.compactToolCalls !== false,
+        ungroupedTools: a.ungroupedTools ?? DEFAULT_UNGROUPED_TOOLS,
       };
     },
     get concurrency() {
@@ -506,6 +496,12 @@ vi.mock("../src/shell.js", async () => {
         setOutputTranscript(enabled: boolean) {
           mockModules.mockConfig.agent.outputTranscript = enabled;
         },
+        setCompactToolCalls(enabled: boolean) {
+          mockModules.mockConfig.agent.compactToolCalls = enabled;
+        },
+        setUngroupedTools(names: readonly string[]) {
+          mockModules.mockConfig.agent.ungroupedTools = [...names];
+        },
       },
       widget: {
         setCompact(enabled: boolean) {
@@ -534,6 +530,9 @@ vi.mock("../src/shell.js", async () => {
         },
         setShowThinking(enabled: boolean) {
           mockModules.mockConfig.agent.widgetShowThinking = enabled;
+        },
+        setShowBashPrograms(enabled: boolean) {
+          mockModules.mockConfig.agent.widgetShowBashPrograms = enabled;
         },
         setNavHint(enabled: boolean) {
           mockModules.mockConfig.agent.widgetNavHint = enabled;

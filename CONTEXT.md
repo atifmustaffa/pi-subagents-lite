@@ -1,6 +1,8 @@
 # pi-subagents-lite
 
-A lightweight pi extension that lets the LLM spawn autonomous child agents for complex tasks. Focused fork of pi-subagents with reduced surface area — no scheduling, no join modes.
+A lightweight pi extension that lets the LLM spawn autonomous child agents for complex tasks, and run remote workflows through the same selection, update, and result flow. Focused fork of pi-subagents with reduced surface area — no scheduling, no join modes.
+
+Definitions are vocabulary, not configuration: defaults, paths and resolution chains live in `README.md`, the config files and the code. An entry names a concept and the one thing that distinguishes it.
 
 ## Language
 
@@ -11,143 +13,167 @@ An autonomous child agent spawned from the parent conversation via the Agent too
 _Avoid_: Child agent, worker, task agent
 
 **Agent type**:
-A named configuration (general-purpose, Explore, or custom) defining a subagent's tool set, skills, system prompt, and default model.
+A named configuration defining a subagent's tool set, skills, system prompt and default model.
 _Avoid_: Agent kind, agent class
 
+**Agent id**:
+The full key of an agent record, shown and accepted in its short form; an ambiguous prefix resolves to nothing (ADR-0010).
+_Avoid_: Short id, agent key
+
 **Agent briefing**:
-A user message sent via `/agents` that teaches the LLM about available agent types and how to use the Agent tool. The LLM learns from conversation context, not from the tool schema.
+A user message sent via `/agents` that teaches the LLM about agent types and the Agent tool through conversation context rather than the tool schema.
 _Avoid_: Agent documentation, tool description
 
 **Stealth tool**:
-A tool registered with a single-dot description but no promptSnippet or promptGuidelines. Usage is taught exclusively through the agent briefing.
+A tool registered with a single-dot description and no prompt snippet or guidelines, taught only through the agent briefing.
 _Avoid_: Hidden tool, minimal tool
 
 ### Configuration
 
 **Global config**:
-The personal baseline config file `~/.pi/agent/subagents-lite.json`, holding the full config surface and the default write target for menu changes.
+The personal baseline config and the default write target for menu changes.
 _Avoid_: User config, personal config
 
-**Project config**:
-The per-project override file `.pi/subagents-lite.json` in a trusted project. Holds only model and concurrency overrides: each key it sets wins over the Global config, and an absent key inherits from it. An empty file (`{}`) is inert.
-_Avoid_: Project settings, local config
-
 **Model override**:
-A model preference for a Subagent. It may be supplied explicitly per spawn through the Agent tool, or configured per-type/global at session, project, or global level. An explicit per-call model wins for that spawn; otherwise the existing configured precedence applies. Persistent overrides are set via `/agents` > Model settings.
+A model preference for one agent type or the default, set at session, project or global scope.
 _Avoid_: Model injection, model preference
 
+**Project config**:
+A trusted project's override layer for model and concurrency keys; a key it sets wins, an absent key inherits, and an empty file is inert.
+_Avoid_: Project settings, local config
+
 **Grace turns**:
-Additional turns allowed after the soft turn limit steer message before hard abort. Default 6, configurable via `/agents` > Model settings.
+Extra turns allowed after the soft turn-limit steer, before hard abort.
 _Avoid_: Grace period, extra turns
 
 **Resolved model**:
-The model a Subagent runs on: explicit per-call model > session per-type > session default > config per-type (project over global) > config default (project over global) > the frontmatter model > the parent session's current model.
+The model a Subagent runs on, from the first source that supplies one: explicit per-call model, session per-type, session default, config per-type, config default, frontmatter, then the parent session's model.
 _Avoid_: Effective model, assigned model
 
 **Thinking level**:
-Per-spawn reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), or `parent` to follow the parent session's current level. Any configurable position may hold `parent`; whichever one does decides. Resolved as the explicit spawn param > frontmatter `thinking` > pi's per-model level for the **Resolved model** (pi's `modelThinkingLevels` setting, keyed `provider/modelId`, project over global) > `defaultThinking` (project over global) > pi's own fallback (pi's `defaultThinkingLevel` setting, else `medium`), then clamped to the model's supported levels (non-reasoning models support only `off`). The pre-spawn menus print the winning source: `frontmatter`, `pi per-model`, `subagent default`, `parent`, `pi default`.
+A per-spawn reasoning effort, or `parent` to follow the parent session; resolved from the spawn parameter, frontmatter, per-model and default settings, then clamped to what the model supports.
 _Avoid_: Reasoning effort, thinking mode, inherit
 
 **Implicit tool loading**:
-What an Agent type gets when its frontmatter omits both `tools` and `registeredTools`: ON (default) passes no tool override and pi applies its `defaultTools` resolution natively; OFF passes `noTools: "all"` so the Subagent starts with none. Explicit frontmatter values always pass through unchanged. Third member of the implicit-loading family (skills, extensions, tools).
+What an Agent type gets when its frontmatter omits `tools` and `registeredTools`: pi's normal resolution, or no tools at all. Explicit frontmatter always passes through.
 _Avoid_: Default tools inheritance, tool fallback
 
 **Built-in extension**:
-An extension bundled with the pi CLI itself (codemode, tool-search, mcp; llama.cpp excluded) that a Subagent session loads via pi's public SDK creators wrapped with pi's own names and `builtin`/`replaceable` flags, so settings-level extension selection applies inside the child loader unchanged. Selectable and deselectable by bare name in Agent type frontmatter `extensions`.
+A pi-bundled extension a Subagent can select by name in its frontmatter, so settings-level extension choice applies inside the child unchanged.
 _Avoid_: Core extension, internal extension, bundled tool
+
+**Compact tool calls**:
+The viewer preference that reshapes tool rows: a **Call run** becomes one count-and-names row, other calls one row each, with no result bodies or hidden thinking. A Workflow run's details use it too.
+_Avoid_: Compact mode, condensed view
+
+**Ungrouped tools**:
+The tool names that keep their normal call block and end a **Call run** around them; names match exactly.
+_Avoid_: Excluded tools, tool categories, grouping allowlist
+
+### Workflows
+
+**Workflow**:
+A graph pipeline run by a remote API through the `Workflow` tool, tracked with Subagents but never a Pi session.
+_Avoid_: Pipeline, flow job, remote agent
+
+**Workflow file**:
+A `.yaml` graph definition discovered from user and trusted project folders, with the nearest trusted file winning a name collision.
+_Avoid_: Workflow definition, workflow agent
+
+**Workflow endpoint**:
+The named address and key that select where a run executes; a project may override the address, never the key.
+_Avoid_: Graph connection, provider config
+
+**Push-per-run**:
+Each run sends its whole parsed **Workflow file** as the create request; the server keeps no registry.
+_Avoid_: Workflow registration, deployment
+
+**Workflow call**:
+A graph node that runs another definition inside the same run, whose inner nodes are addressed by a dotted name.
+_Avoid_: Child run, sub-workflow, nested workflow
+
+**Workflow card**:
+The `Workflow` tool's transcript row, shaped like the Agent card, showing the run's status and task or answer; streamed node output stays in its details view.
+_Avoid_: Live workflow row, streaming result card
+
+**Settlement**:
+The outcome a run publishes once, which reaches the parent as a **Nudge** when no call is left waiting.
+_Avoid_: Completion event, final result
+
+**Call section**:
+One **Workflow call**'s section of a run's details view, grouping every **Visit** by address and folding like a **Node fold**.
+_Avoid_: Scope box, call group
 
 ### Worktrees
 
 **Worktree**:
-A linked git worktree of the same repository as the parent, distinguished by its `--git-dir` pointing outside the worktree root. One possible target of the `worktree_path` Agent tool param (any git repo on disk is accepted).
-_Avoid_: Git worktree, sibling worktree
-
-**Worktree path**:
-The resolved absolute filesystem path passed to the `worktree_path` param. Must be inside a git repository (any repo on disk, not only the parent's). Used as the subagent's working directory for its session, resource loader, and system prompt.
-**Worktree label**:
-A short human-readable identifier derived from the worktree path. `basename(root)` when targeting the root, else `basename(root)/<relative subpath>`.
-_Avoid_: Worktree name
+The resolved `worktree_path` that sets a subagent's working directory; any git repo on disk is accepted. The widget shows a short label derived from it.
+_Avoid_: Git worktree, worktree path, worktree name
 
 ### Runtime
 
-**Activity tracker**:
-Per-agent transient display state (active tools, streaming response text) bridging spawn callbacks and the TUI widget renderer. Accumulated stats live on the AgentRecord, not here.
-_Avoid_: Agent monitor, agent stats
+**Hand-back**:
+A call that returns while its run keeps going: the note stands in for an outcome and the **Settlement** reaches the session later as one notification.
+_Avoid_: Detached call, returned call
 
 **Nudge**:
-A completion notification delivered to the parent session when a background agent settles (first settlement only), or when any agent settles after a continuation. A foreground agent's initial result returns inline through the tool call and delivers no nudge. Batched with a 200ms hold to coalesce rapid completions.
+A completion notification delivered to the parent when no tool call is left waiting to receive it, whether or not the work started in the background.
 _Avoid_: Callback, notification
 
 **Parent interrupt binding**:
-The binding of a foreground Subagent to its parent run's interrupt signal, established at spawn. When the signal aborts (Esc during streaming or tool execution, a stop command, or session shutdown), a running Subagent stops as Stopped (stoppedBy "user", partial output preserved) and a queued Subagent is cancelled before starting. The binding is detached when the Subagent settles, stops, or is removed, so a later interrupt never touches settled work. Background Subagents are never bound.
+The link that makes a foreground Subagent stop or cancel when its parent run is interrupted, detached once it settles; background Subagents are never bound.
 _Avoid_: Parent abort signal, interrupt listener, parent signal binding
 
 **Settled**:
-An agent that is no longer in progress, in one of the terminal statuses: completed, turn_limited, aborted, stopped, error. The AgentStatus tool always lists in-progress (running, queued) agents and shows settled agents most-recently-settled first, capped at the configured `agentStatusLimit` (0 = auto: 2 × default concurrency).
+An agent no longer in progress: completed, turn_limited, aborted, stopped or error.
 _Avoid_: Done agent, finished agent, terminal agent
 
-**Agent id**:
-The 17-character key of an agent record. All tool and widget text shows the first 8 characters; tool input accepts that shown form when it matches exactly one retained agent, and an ambiguous prefix resolves to nothing. The ambiguity error is the only place a full id is printed (ADR-0010).
-_Avoid_: Short id (as a second kind of id), agent key
-
 **MessageAgent**:
-The main session agent's tool for sending input to a **Subagent** it already spawned: a running agent receives it at its next turn boundary, a **Settled** agent with a live session restarts. Same seam as the **ConversationViewer overlay**'s steer/continue. Runs parent-ward; the opposite direction is a **Nudge**.
+The tool that sends input to a Subagent already spawned: a running agent receives it at its next turn boundary, a **Settled** one with a live session restarts. It runs parent-ward, the opposite of a **Nudge**.
 _Avoid_: SteerAgent, agent messaging tool, follow-up
 
 **Watchdog**:
-Time-based stuck-agent detection that stops a running agent when a single tool call exceeds the tool timeout, or when the agent produces no activity (tool events or streamed response text) for longer than the idle timeout. Both thresholds are configurable in minutes; a watchdog stop is recorded with a reason distinct from a user stop.
-_Avoid_: Timeout killer, stuck-agent detector
-
-## Relationships
-
-- An **Agent type** has an optional **Model override**
-- An **Agent type** with frontmatter tools omitted resolves its tool set via **Implicit tool loading**
-- An **Agent type**'s frontmatter `extensions` list selects and deselects **Built-in extensions** by bare name
-- A **Subagent** session loads **Built-in extensions** unless its **Agent type** resolves `extensions` to false
-- A **Project config** overrides the **Global config** per key, for model and concurrency settings only
-- A **Subagent** is spawned from one **Agent type**
-- A **Subagent** may run in a **Worktree** of the parent's repo or in a directory inside any other git repo on disk
-- An **Agent briefing** describes all available **Agent types** to the LLM
-- A **Stealth tool** requires an **Agent briefing** before the LLM can use it
-- An **Activity tracker** is created per spawn and cleaned up on completion
-- A **Nudge** is emitted when a background agent completes, errors, or is stopped (first settlement), and on every settlement of a continued agent
-- **Grace turns** are added to the max turns limit to determine when a steered agent is hard-aborted
-- A **Watchdog** stops a **Subagent** when a tool call or inactivity exceeds its configured thresholds
-- A **Parent interrupt binding** stops a foreground **Subagent** when the parent run is interrupted; background **Subagents** are never bound
-- A **Subagent** that is not in progress is **Settled** (completed, turn_limited, aborted, stopped, or error)
-- A **Watchdog** stop records a reason distinct from a user stop
-- A **Worktree path** is the absolute resolved path passed via `worktree_path`
-- A **Worktree label** is derived from a **Worktree path** for compact display
-- The `worktree_path` tool param is taught to the LLM via the **Agent briefing**
-- An **Agent type** has one **Resolved model**; its **Thinking level** is clamped to that model's supported levels
-- A **Thinking level** of `parent` is a value on an existing chain position, not a position of its own, and is resolved before the **Subagent** session exists so no surface can show it as a level
-- The Model settings menu lists only Agent types with an explicit per-type **Model override** at the session, project, or global layer; frontmatter-only and inheriting types are never listed
-- A running **Subagent** takes a **MessageAgent** message even before its session exists (buffered for the session's start); a **Subagent** that is not running takes one only through a live session
-- A **MessageAgent** message lands after the current turn's tool calls finish, never mid-tool-call, and is dropped if the run settles before that boundary
-- **MessageAgent** continues any **Settled** **Subagent** with a live session, including one a human stopped: the model can restart a deliberately stopped agent
-- Only the main session agent holds **MessageAgent**, `StopAgent` and `AgentStatus`; a **Subagent** never does, so cross-**Subagent** messaging and stopping are unreachable
-- A **Nudge** carries a **Subagent** result parent-ward; **MessageAgent** carries input the other way
+Stuck-agent detection that stops a run on a tool call or idle timeout exceeding its threshold, recording a reason distinct from a user stop.
+_Avoid_: Stuck-agent detector, idle killer
 
 ### Navigation
 
 **Navigation mode**:
-Keyboard-driven browsing of agents in the widget (`↑↓` move, `Enter` view, `Esc` back).
-State lives on AgentWidget. Key handler in events.ts delegates via public API.
+Keyboard browsing of agents in the widget: arrows move, `Enter` views, `Esc` returns.
 _Avoid_: Nav menu, agent selector
 
 **Roster**:
-Ordered list of navigable entries during navigation mode: `main` (virtual) + agents
-in widget render order (finished → running → queued, newest-first within each).
+The ordered entries navigation moves through: `main` plus agents in widget order.
 _Avoid_: Agent list, nav list
 
 **Freeze window**:
-The 2-second period after the last `↑`/`↓` nav move during which the roster keeps its order — a completing agent flips to its live ✓ state in place instead of re-sorting. Membership and row content are never frozen; only ordering is.
+The brief period after a navigation move during which the roster keeps its order, so a completing agent changes in place.
 _Avoid_: Debounce period, nav lock
 
 **Re-rank**:
-Rebuilding the roster into live display order (finished → running → queued) once the freeze window elapses; repeats on every render tick while the user stays idle. The highlight follows its agent by id across a re-rank.
+Rebuilding the roster into live display order once the freeze window ends, carrying the highlight with its agent.
 _Avoid_: Re-sort, refresh
 
 **ConversationViewer overlay**:
-Live, scrollable view of an agent's conversation, streamed from session events. Opened from the running-agents menu; owns input while open (`Enter` steers, `s` stops).
+A live scrollable view of an agent's conversation that owns input while open.
 _Avoid_: ResultViewer, snapshot viewer
+
+**Call run**:
+Two or more consecutive eligible tool calls, counted across turns and ended by visible text, revealed thinking or an **Ungrouped tools** name; one call is not a run.
+_Avoid_: Tool group, tool batch, call cluster, merged calls, assistant turn
+
+**Turn fold**:
+The rule that collapses calls above the last model reply into one row, which a click opens again in the viewer that made it.
+_Avoid_: Turn boundary, auto-collapse, global fold, per-call fold
+
+**Visit**:
+One dispatch of a node in a run's details, keyed by its place in the run; a call's own visit opens a **Call section**.
+_Avoid_: Node appearance, dispatch instance
+
+**Node fold**:
+The rule that keeps the newest **Visit** open until the next starts, then folds it to one header; a click or Ctrl+O toggles it without changing pi's tool-output flag.
+_Avoid_: Collapse all, global tool fold
+
+**Call row**:
+One tool call rendered in pi's own form, with no result body; an unrecognized tool shows its name and `key=value` arguments, and long text wraps rather than being cut.
+_Avoid_: Tool line, call summary

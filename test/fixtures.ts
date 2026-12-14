@@ -5,12 +5,13 @@
  *   - shellMock: ../src/shell.js stubs (parameterized by hoisted fns)
  */
 
-import { vi, type Mock } from "vite-plus/test";
+import { vi, expect, type Mock } from "vite-plus/test";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionContext,
   ExtensionUIContext,
+  Skill,
 } from "@earendil-works/pi-coding-agent";
 import { shallowMerge, defaultUi, defaultSessionManager, defaultModel, defaultModelRegistry } from "./mock-utils.js";
 import type { TObject } from "typebox";
@@ -24,6 +25,7 @@ import type {
   AgentRecord,
 } from "../src/types.js";
 import type { SubagentsConfig } from "../src/models/model-precedence.js";
+import type { StatsVisibility } from "../src/ui/format.js";
 import type { SpawnCoordinator } from "../src/spawn/spawn-coordinator.js";
 import type { AgentWidget } from "../src/ui/agent-widget.js";
 
@@ -39,7 +41,7 @@ import type { AgentWidget } from "../src/ui/agent-widget.js";
 /* ------------------------------------------------------------------ */
 
 /** Partial overrides for makeAgentRecord; each sub-object merges into the base. */
-export interface AgentRecordOverrides extends Partial<Pick<AgentRecord, "id" | "result" | "error">> {
+export interface AgentRecordOverrides extends Partial<Pick<AgentRecord, "id" | "result" | "error" | "workflow">> {
   lifecycle?: Partial<AgentLifecycle>;
   display?: Partial<AgentDisplayInfo>;
   execution?: Partial<AgentExecutionState>;
@@ -82,7 +84,10 @@ export function makeAgentRecord(overrides: AgentRecordOverrides = {}): AgentReco
 /** The partial ConfigStore projection the shell mock serves. */
 export interface MockShellStore {
   agent: Partial<SubagentsConfig["agent"]>;
+  /** What an Agent card and the viewer's header may show, as the store resolves it. */
+  statsVisibility?: StatsVisibility;
   modelFor?: (type: string, parentModelId: string, agentConfig?: { model?: string }) => string;
+  notifyToolsExpanded?: (expanded: boolean) => void;
 }
 
 export interface ShellMockFns {
@@ -139,6 +144,7 @@ export function shellMock(fns: ShellMockFns = {}) {
           exposeDescriptions: false,
         },
         modelFor: () => "anthropic/claude-sonnet-4-6",
+        notifyToolsExpanded: () => {},
       } satisfies MockShellStore),
     coordinator: fns.coordinator ?? { spawn: vi.fn() },
     widget: fns.widget ?? undefined,
@@ -231,7 +237,7 @@ export interface MockExtensionApi {
   registerTool: Mock<(tool: RegisteredTool) => void>;
   registerCommand: Mock<(name: string, options: Omit<RegisteredCommand, "name">) => void>;
   registerMessageRenderer: Mock<(customType: string, renderer: MessageRendererCapture) => void>;
-  on: Mock<(event: string, handler: ListenerHandler) => void>;
+  on: Mock<(event: string, handler: ListenerHandler) => () => void>;
   sendUserMessage: Mock;
   sendMessage: Mock;
   exec: Mock;
@@ -270,7 +276,12 @@ export function createMockExtensionAPI(): MockExtensionAPI {
         messageRenderers.push({ customType, renderer });
       }),
       on: vi.fn((event: string, handler: ListenerHandler) => {
-        listeners.push({ event, handler });
+        const listener = { event, handler };
+        listeners.push(listener);
+        return () => {
+          const index = listeners.indexOf(listener);
+          if (index !== -1) listeners.splice(index, 1);
+        };
       }),
       sendUserMessage: vi.fn(),
       sendMessage: vi.fn(),
@@ -576,21 +587,78 @@ export function makeResolvablePromise() {
 /* ------------------------------------------------------------------ */
 
 /**
- * Create a skill directory with SKILL.md in <tmpDir>/.pi/skills/<name>/.
+ * Create a skill directory with SKILL.md in <tmpDir>/.pi/skills/<name>/. Returns the SKILL.md path,
+ * the value a resolved pool entry carries.
  */
-export function createSkillDir(tmpDir: string, name: string, description: string, body: string) {
+export function createSkillDir(tmpDir: string, name: string, description: string, body: string): string {
   const skillDir = join(tmpDir, ".pi", "skills", name);
   mkdirSync(skillDir, { recursive: true });
   const content = `---\nname: ${name}\ndescription: ${description}\n---\n\n${body}`;
-  writeFileSync(join(skillDir, "SKILL.md"), content);
+  const skillFile = join(skillDir, "SKILL.md");
+  writeFileSync(skillFile, content);
+  return skillFile;
 }
 
 /**
- * Create a flat skill file in <tmpDir>/.pi/skills/<name>.md.
+ * A skill pool entry as Pi's resolver returns one: `filePath` names the file, `baseDir` and
+ * `sourceInfo` exist because pi's `Skill` requires them.
  */
-export function createFlatSkill(tmpDir: string, name: string, description: string, body: string) {
-  const skillsDir = join(tmpDir, ".pi", "skills");
-  mkdirSync(skillsDir, { recursive: true });
-  const content = `---\nname: ${name}\ndescription: ${description}\n---\n\n${body}`;
-  writeFileSync(join(skillsDir, `${name}.md`), content);
+export function makeSkill(
+  name: string,
+  description: string,
+  filePath: string,
+  opts: { disableModelInvocation?: boolean } = {},
+): Skill {
+  return {
+    name,
+    description,
+    filePath,
+    baseDir: join(filePath, ".."),
+    sourceInfo: {} as Skill["sourceInfo"],
+    disableModelInvocation: opts.disableModelInvocation ?? false,
+  };
+}
+
+/**
+ * Write a local pi package at `packageDir` contributing one skill directory, the shape pi's package
+ * manager resolves. Returns the SKILL.md path; the caller configures it as a package where needed.
+ * The skill description is "Contributed by the fixture package".
+ */
+export function createSkillPackage(packageDir: string, skillName: string): string {
+  const skillDir = join(packageDir, "skills", skillName);
+  mkdirSync(skillDir, { recursive: true });
+  const manifest = JSON.stringify({ name: "fixture-package", pi: { skills: ["./skills"] } });
+  writeFileSync(join(packageDir, "package.json"), manifest);
+  const skillFile = join(skillDir, "SKILL.md");
+  writeFileSync(
+    skillFile,
+    `---\nname: ${skillName}\ndescription: Contributed by the fixture package\n---\n\nFixture body.`,
+  );
+  return skillFile;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Waiting for work the application already started                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Poll `check` until it stops throwing, failing after `timeout`.
+ *
+ * `vi.waitFor`'s 50ms default interval, not the code under test, is what paced these suites: work
+ * already in flight landed within a microtask and was still waited out a whole poll at a time. The
+ * interval stays at 1ms rather than 0 because `vi.waitFor` advances a fake clock by exactly one
+ * interval per poll, and a 0 interval would spin without ever moving it.
+ */
+export function poll<T>(check: () => T, timeout = 1_000): Promise<T> {
+  return vi.waitFor(check, { interval: 1, timeout });
+}
+
+/**
+ * The text trust boundary: no terminal control sequence, control character or bidi
+ * control may survive into a painted frame. Assert on the frame as painted — a
+ * reader that strips styling can strip the leak it is checking for.
+ */
+export function expectNoTerminalControls(frame: readonly string[]): void {
+  // oxlint-disable-next-line no-control-regex -- asserting no control character survives is the point
+  expect(frame.join("\n")).not.toMatch(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F\uFFF9-\uFFFB\p{Bidi_Control}]/u);
 }

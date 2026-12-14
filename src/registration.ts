@@ -1,6 +1,7 @@
 import { Type, type TSchema } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { formatAgentTypeDescriptions, getVisibleAgentInfos } from "./agents/agent-types.ts";
+import { getVisibleAgentInfos } from "./agents/agent-types.ts";
+import { formatSelectorDescription, AGENT_SELECTOR_HEADER } from "./selector-descriptions.ts";
 import {
   executeAgentTool,
   executeContinueAgentTool,
@@ -13,12 +14,13 @@ import {
   renderAgentToolCall,
   renderAgentToolResult,
   renderStatusLine,
-  renderSubagentResult,
   renderSubagentMessage,
   registerAgentInvalidation,
 } from "./ui/renderer.ts";
+import { renderSubagentResultToggleable } from "./ui/subagent-result-toggle.ts";
 import { showAgentsMainMenu } from "./ui/menu/menus.ts";
 import { getStore } from "./shell.ts";
+import { registerWorkflowTool } from "./workflows/workflow-tool.ts";
 import type { SubagentParentContext } from "./agents/subagent-context.ts";
 
 // Provider-side json_schema enforcement; "prefer" falls back gracefully on
@@ -34,18 +36,15 @@ const CONSTRAINED_SAMPLING = { type: "json_schema", strict: "prefer" } as const;
 export function registerAgentTool(pi: ExtensionAPI): void {
   const settings = getStore().agent;
   const visible = getVisibleAgentInfos();
-  const types = visible.map((info) => info.name);
   const useConstrained = settings.agentToolStrictMode;
 
-  // Plain string (not anyOf) keeps the prompt concise; types listed in
-  // description for discoverability. With exposeDescriptions on, each visible
-  // agent's Markdown description joins the listing (read at registration
-  // time — re-registered at session_start, so it applies to the next
-  // session). No visible types → no description at all, in either mode.
+  // Plain string (not anyOf) keeps the prompt concise. The listing is read at registration time —
+  // re-registered at session_start, so a setting change applies to the next session. No visible
+  // types get no description at all, in either mode.
   const agentType =
-    types.length > 0
+    visible.length > 0
       ? Type.String({
-          description: settings.exposeDescriptions ? formatAgentTypeDescriptions(visible) : types.join(","),
+          description: formatSelectorDescription(visible, AGENT_SELECTOR_HEADER, settings.exposeDescriptions),
         })
       : Type.String();
 
@@ -97,6 +96,7 @@ export function registerAgentTool(pi: ExtensionAPI): void {
         invalidate?: () => void;
         state?: Record<string, unknown>;
         executionStarted?: boolean;
+        args?: Record<string, unknown>;
       },
     ) => {
       const isError = context?.isError ?? false;
@@ -128,6 +128,7 @@ export function registerAgentTool(pi: ExtensionAPI): void {
 
 export function registerTools(pi: ExtensionAPI): void {
   registerAgentTool(pi);
+  registerWorkflowTool(pi);
 
   const stopAgentTool = {
     name: "StopAgent",
@@ -236,7 +237,7 @@ function registerCommandsAndMessages(pi: ExtensionAPI): void {
   // Message renderer — subagent-result (background agent completion)
   pi.registerMessageRenderer("subagent-result", (message, options, theme) => {
     const store = getStore();
-    return renderSubagentResult(
+    return renderSubagentResultToggleable(
       message as { content?: string; details?: Record<string, unknown> },
       options as { expanded?: boolean },
       theme,

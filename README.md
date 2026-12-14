@@ -5,19 +5,20 @@
 
 Sub-agents for [pi](https://pi.dev). Schema-first, minimal token overhead.
 
-Spawn custom agents in isolated sessions with their own tools, extensions, and model. Four tools (`Agent`, `StopAgent`, `MessageAgent`, and `AgentStatus`) use no description to minimize schema overhead. The tool names and parameter names, such as `run_in_background` and `worktree_path`, are part of the schema.
+Spawn custom agents in isolated sessions with their own tools, extensions, and model. Five tools (`Agent`, `StopAgent`, `ContinueAgent`, `MessageAgent`, and `AgentStatus`) use no description to minimize schema overhead. The tool names and parameter names, such as `run_in_background` and `worktree_path`, are part of the schema.
 
 Foreground and background agents with detailed model configuration, concurrency, custom agent types, steering and continuation, cross-repo worktree support, configurable system prompt modes, a live widget and conversation viewer with cost tracking, and a watchdog for stuck agents.
 
 ## Install
 
-Requires Node.js >= 22.19.0 and pi >= 0.99.0.
+Requires Node.js >= 22.19.0 and pi >= 1.5.1.
 
 ```bash
 pi install npm:pi-subagents-lite
 pi install -l npm:pi-subagents-lite   # project-local
 pi -e npm:pi-subagents-lite           # try without installing
 ```
+`vp` is the project's test and check runner.
 
 ## Usage
 
@@ -33,7 +34,9 @@ The LLM calls `Agent` like any other tool. Foreground agents return inline with 
   └ Now I have enough information to provide a comprehensive answer.
 ```
 
-The widget shows running and recently finished agents above the editor. `↓`/`↑` highlights an agent, `Enter` opens the conversation viewer, `Esc` closes navigation. The viewer streams the live transcript — thinking blocks, tool calls, and compaction summaries. Tool results are not shown: each call appears as a single status-colored line (pending → success/error).
+The widget shows running and recently finished agents above the editor. With `widgetShowBashPrograms` on (default off; `/agents` → Settings → Widget → Display → Show bash programs), the activity line names the programs a subagent's running `bash` calls have started (`└ running: sleep ×10, cat (12s)…`: repeats counted, at most four names, then `+N`, and the oldest call's elapsed time from one second onward). On Linux, the widget samples `/proc` only while visible and a `bash` call is running: at most once per second per agent while the same calls run, with a fresh sample when the set of calls changes. If the setting is off or the Linux probe is unavailable, the widget keeps the generic command label without sampling.
+
+`↓`/`↑` highlights an agent, `Enter` opens the conversation viewer, and `Esc` closes navigation. The viewer streams thinking blocks, tool calls, and compaction summaries. Mouse gestures (scrolling, clicking) need pi's fullscreen TUI: under `tuiMode: "regular"` the terminal reports no mouse events.
 
 The `/agents` menu covers active and settled agents (view, steer or continue, stop, clear), manual spawns without an LLM round-trip, model and concurrency settings, agent behavior, system prompts, widget settings, and diagnostics.
 
@@ -41,6 +44,7 @@ The `/agents` menu covers active and settled agents (view, steer or continue, st
 
 - `Agent` spawns a sub-agent (see [Agent options](#agent-options) for parameters).
 - `StopAgent` stops a running or queued agent by ID. IDs come from the spawn result, the stop error, or `/agents`.
+- `ContinueAgent` takes an `agent_id` (full or unique displayed short ID) and a `prompt` to resume a settled agent with a live session. It does not steer running agents.
 - `MessageAgent` gives an existing agent more input by ID: a running one picks it up at its next turn boundary; a settled one continues with its own context if its session is live and a model concurrency slot is available. Subagents can also use it; omitting `agent_id` (or setting it to `null`) sends the message to their parent instead.
 - `AgentStatus` lists every running and queued agent, plus a configurable number of recently settled agents (default: twice the default concurrency). It tells the LLM not to poll for updates.
 
@@ -99,8 +103,8 @@ A minimal agent with just `name` and `description` gets the same default tools, 
 | `exclude_tools`         | list or comma-separated string  | none                                                        | Tool blacklist. Mutually exclusive with `tools`.                                                                                                                                                                                                          |
 | `extensions`            | `true` \| `string[]` \| `false` | `true`                                                      | Which extensions load, including their tools, hooks, and commands. The `tools` field separately controls tool access.                                                                                                                                     |
 | `exclude_extensions`    | `string[]`                      | none                                                        | Extension blacklist.                                                                                                                                                                                                                                      |
-| `skills`                | `true` \| `string[]` \| `false` | `true`                                                      | Skill whitelist (metadata-only in system prompt).                                                                                                                                                                                                         |
-| `preload_skills`        | `string[]` \| `false`           | `false`                                                     | Dump full SKILL.md content into the system prompt. Expensive.                                                                                                                                                                                             |
+| `skills`                | `true` \| `string[]` \| `false` | `true`                                                      | Skill whitelist (metadata-only in system prompt). Names resolve where Pi resolves skills: configured packages, the `skills` setting, `.pi/skills`, ancestor `.agents/skills`, and the user directories.                                                   |
+| `preload_skills`        | `string[]` \| `false`           | `false`                                                     | Dump full SKILL.md content into the system prompt. Expensive. Other skills stay listed as metadata, and a preloaded skill is left out of that listing.                                                                                                     |
 | `model`                 | string                          | inherit parent                                              | `"provider/model-id"`. See [Model resolution](#model-resolution).                                                                                                                                                                                         |
 | `thinking`              | string                          | see [Thinking level resolution](#thinking-level-resolution) | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `parent` to follow the parent session.                                                                                                                                                      |
 | `max_turns`             | number                          | unlimited                                                   | Soft turn limit, then grace turns before hard abort.                                                                                                                                                                                                      |
@@ -137,6 +141,8 @@ Every agent whose frontmatter omits `tools` then starts with codemode active, ex
 - `thinking` optionally selects the reasoning level for this spawn: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `parent`.
 - `run_in_background` requests that the agent return without waiting for completion and notify the parent when done. If the child has `MessageAgent` active, it is backgrounded regardless of this parameter, including an explicit `false`.
 - `worktree_path` is a directory inside any git repository on disk. Relative paths resolve against the parent's working directory. See [Worktree paths and trust](#worktree-paths-and-trust).
+
+Completion notifications from subagents and Workflows start a new turn if the parent is idle, or give a busy parent a turn to read the result. Esc saves notifications already pending without restarting the interrupted turn.
 
 Explicit per-call `model` and `thinking` values win for that spawn. When omitted, the existing config/frontmatter/default resolution is unchanged. `max_turns` and `max_tokens` remain config/frontmatter-driven.
 
@@ -198,9 +204,21 @@ Settings
 
 Use `/agents` > Settings > Widget to configure layout, model/thinking labels, and displayed stats.
 
+### Conversation viewer display
+
+Every call row reads the way pi writes that tool: `bash` shows `$ <command>` and `powershell` `PS> <command>`, with a `timeout` argument kept as pi's ` (timeout 30s)` suffix, etc.
+
+`compactToolCalls` (default on) presents tool calls compactly. A run of two or more consecutive eligible calls — in the order the viewer already shows them, across turns — becomes one row such as `5 tools (read, grep, find)`.
+
+`ungroupedTools` (default `write`, `edit`, `replace`, `bash`, `codemode`, `Agent`, `StopAgent`, `MessageAgent`) names the tools the viewer keeps separate instead of folding into a run; such a call keeps its three-line block while its turn is being made.
+
+Everything above a visible model reply is a finished turn. A finished turn whose calls took more than one position collapses into one row such as `4 tools (bash, read, grep)`, ungrouped blocks included; click it to open that turn's layout beneath and click again to close. A one-call turn is left alone: a single tool is never summarized.
+
+A `codemode` call stays separate even if you remove it from `ungroupedTools`. It shows a live trace of its nested calls in the usual tool row format, such as `read package.json:1-12`. In compact mode, adjacent eligible nested calls group into a single row that counts running, failed, and cancelled calls; ungrouped calls show their own status icons. Expand `codemode` to see the script, individual calls, and any reported failure reasons.
+
 ### Project-level config
 
-A project can commit its own defaults as `.pi/subagents-lite.json` (same file name as the global one). This is an override layer, not a full config. It may contain only model and concurrency settings (`agent.default`, per-type model overrides, `concurrency`), and each key it sets overrides the global file's value. Every other setting (widget, watchdog, spawn defaults) always comes from the global file. The effective value of each key resolves as: session override > project file > global file > built-in default.
+A project can commit its own defaults as `.pi/subagents-lite.json` (same file name as the global one). This is an override layer, not a full config. It may contain model and concurrency settings (`agent.default`, per-type model overrides, `concurrency`), and each key it sets overrides the global file's value. Every other setting (widget, watchdog, spawn defaults) always comes from the global file. A key the project layer cannot make effective is ignored and named by one load-time warning (`Ignoring unknown keys in project config …`) that lists the keys and never prints their values. The warning a config file earns is printed once per Pi start, by the session-start read. The effective value of each key resolves as: session override > project file > global file > built-in default.
 
 ### System prompt mode
 

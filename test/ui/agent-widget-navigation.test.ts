@@ -195,6 +195,37 @@ describe("navigation state machine", () => {
       expect(widget.isViewerOpen()).toBe(false);
     });
   });
+
+  describe("editor focus probe", () => {
+    /** pi's editor, as far as the widget's duck-typing can see it. */
+    const editor = { getText: () => "", setText: () => {} };
+
+    /** Paint one row, which is what gives the widget its TUI reference. */
+    function renderWith(tui: Record<string, unknown>): void {
+      manager.listAgents = () => [makeFinishedAgent("f1")];
+      renderWidgetLines(widget, tui as never);
+    }
+
+    it("answers no before the widget has a TUI to ask", () => {
+      // A guess of "yes" here makes the input listener take Escape from whatever is really focused.
+      expect(widget.isEditorFocused()).toBe(false);
+    });
+
+    it("answers yes when the TUI's focused component is the editor", () => {
+      renderWith({ terminal: { columns: 200 }, focusedComponent: editor });
+      expect(widget.isEditorFocused()).toBe(true);
+    });
+
+    it("answers no when an overlay is up", () => {
+      renderWith({ terminal: { columns: 200 }, focusedComponent: editor, hasOverlay: () => true });
+      expect(widget.isEditorFocused()).toBe(false);
+    });
+
+    it("answers no when the TUI has no focused component", () => {
+      renderWith({ terminal: { columns: 200 }, focusedComponent: null });
+      expect(widget.isEditorFocused()).toBe(false);
+    });
+  });
 });
 
 /* ------------------------------------------------------------------ */
@@ -249,80 +280,6 @@ describe("navigation roster", () => {
     // Without nav active, queued agents render as "2 queued" block
     const lines = renderWidgetLines(widget);
     expect(lines.some((l: string) => l.includes("2 queued"))).toBe(true);
-  });
-});
-
-/* ------------------------------------------------------------------ */
-/*  Rendering tests                                                   */
-/* ------------------------------------------------------------------ */
-
-describe("navigation rendering", () => {
-  let widget: AgentWidget;
-  let manager: AgentManager;
-  let activity: Map<string, LiveView>;
-
-  beforeEach(() => {
-    manager = makeMockManager([]);
-    activity = new Map();
-    widget = new AgentWidget(manager, (id) => activity.get(id));
-  });
-
-  describe("heading hint text", () => {
-    it("shows 'down to navigate' hint when navigation is inactive", () => {
-      const running = makeRunningAgent("r1");
-      activity.set("r1", makeActivity("r1"));
-      manager.listAgents = () => [running];
-
-      const lines = renderWidgetLines(widget);
-      expect(lines[0]).toContain("to navigate");
-    });
-
-    it("shows navigation hint when navigation is active", () => {
-      const running = makeRunningAgent("r1");
-      activity.set("r1", makeActivity("r1"));
-      manager.listAgents = () => [running];
-      widget.navActivate();
-
-      const lines = renderWidgetLines(widget);
-      expect(lines[0]).toContain("navigate");
-      expect(lines[0]).toContain("enter view");
-      expect(lines[0]).toContain("esc back");
-    });
-  });
-
-  describe("highlight marker", () => {
-    it("renders '→' marker on the highlighted running agent", () => {
-      const running = makeRunningAgent("r1");
-      activity.set("r1", makeActivity("r1"));
-      manager.listAgents = () => [running];
-      widget.navActivate(); // highlights index 1 = the running agent
-
-      const lines = renderWidgetLines(widget);
-      // The agent line (after heading) should contain '→'
-      const agentLine = lines[1];
-      expect(agentLine).toContain("→");
-    });
-
-    it("renders '→' marker on the highlighted finished agent", () => {
-      const finished = makeFinishedAgent("f1");
-      manager.listAgents = () => [finished];
-      widget.navActivate();
-
-      const lines = renderWidgetLines(widget);
-      const agentLine = lines[1];
-      expect(agentLine).toContain("→");
-    });
-
-    it("does not render '→' marker when navigation is inactive", () => {
-      const running = makeRunningAgent("r1");
-      activity.set("r1", makeActivity("r1"));
-      manager.listAgents = () => [running];
-
-      const lines = renderWidgetLines(widget);
-      // No '→' marker in agent lines
-      const agentLine = lines[1];
-      expect(agentLine).not.toContain("→");
-    });
   });
 });
 

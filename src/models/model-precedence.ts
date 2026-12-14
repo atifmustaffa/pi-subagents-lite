@@ -30,7 +30,7 @@ export interface SubagentsConfig {
     widgetMaxLines?: number;
     widgetMaxLinesCompact?: number;
     widgetCompact?: boolean;
-    /** Show background completion cards in the TUI. Default: true. */
+    /** Show the subagent and Workflow run completion cards in the transcript. Default: true. */
     showCompletionCards?: boolean;
     widgetShortcut?: boolean;
     /** System prompt mode: replace (default), inherit parent, or custom file. */
@@ -69,6 +69,8 @@ export interface SubagentsConfig {
     outputTranscript?: boolean;
     /** When true, agent colors (spinner, status icons, picker bullets) are enabled. Default: true. */
     showAgentColors?: boolean;
+    /** Name the programs a running `bash` call started in the widget. Default: false. */
+    widgetShowBashPrograms?: boolean;
 
     /** When > 0, thinking deltas stream to output file during message_update events. Default: 0 (disabled). */
     outputThinkingBufferSize?: number;
@@ -82,12 +84,31 @@ export interface SubagentsConfig {
     modelThinkingPlacement?: ModelThinkingPlacement;
     /** Status bar format: 'full' (default) or 'compact'. */
     statusBarFormat?: "full" | "compact";
-    [agentType: string]: string | null | undefined | boolean | number;
+    /** Summarize eligible tool-call runs in the conversation viewer. An absent key means on. */
+    compactToolCalls?: boolean;
+    /** Tool names the conversation viewer never groups. An absent key means DEFAULT_UNGROUPED_TOOLS, an empty list none. */
+    ungroupedTools?: string[];
+    [agentType: string]: string | null | undefined | boolean | number | string[];
   };
   concurrency: {
     default: number;
     providers?: Record<string, number>;
     models?: Record<string, number>;
+  };
+  /**
+   * Workflow endpoints, resolved per run (US-6). The merged settings retain unusable URL, key and
+   * default values. `workflows/endpoints.ts` refuses the run rather than falling back to another
+   * endpoint or sending it unauthenticated (US-34, US-8).
+   */
+  workflows: {
+    /**
+     * Whether the `Workflow` tool is registered at all. OFF by default: the feature needs a Workflow
+     * endpoint the typical consumer does not have. Read once when the extension registers its tools,
+     * so flipping it takes effect on the next pi start.
+     */
+    enabled: boolean;
+    endpoints: Record<string, { url?: unknown; apiKey?: unknown }>;
+    defaultEndpoint: unknown;
   };
 }
 

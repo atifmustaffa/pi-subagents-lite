@@ -14,10 +14,13 @@
 import { getAgentConfig } from "../agents/agent-types.ts";
 import { agentColorAnsi } from "../agent-color.ts";
 import { getStore } from "../shell.ts";
-import type { SubagentType, AgentInvocation } from "../agents/types.ts";
-import type { AgentRecord, AgentStatus } from "../types.ts";
+import type { SubagentType } from "../agents/types.ts";
+import type { AgentRecord, AgentStatus, WorkflowRunInfo } from "../types.ts";
+import { isActiveRecord, SHORT_ID_LENGTH } from "../types.ts";
 import type { Theme } from "./types.ts";
-import { formatTokens, formatCost } from "../agents/usage.ts";
+import { plainText } from "./sanitize.ts";
+import { firstPromptLine } from "../utils.ts";
+import { formatTokens, formatCost, getSessionContextPercent } from "../agents/usage.ts";
 import type { ModelThinkingPlacement } from "../config/types.ts";
 
 // ---- Agent color toggle ----
@@ -34,9 +37,12 @@ export function applyAgentColor(text: string, ansiColor: string, fallback: () =>
 
 // ---- Status icons ----
 
+/** The theme color a status is marked with. */
+export type StatusColor = "accent" | "success" | "warning" | "error" | "dim";
+
 /** Single source of truth for per-agent status icons, shared by the tool call lines,
  * the subagent status widget, and the conversation viewer. */
-const STATUS_ICON: Record<AgentStatus, { icon: string; color: "accent" | "success" | "warning" | "error" | "dim" }> = {
+const STATUS_ICON: Record<AgentStatus, { icon: string; color: StatusColor }> = {
   queued: { icon: "◆", color: "accent" },
   running: { icon: "◈", color: "accent" },
   completed: { icon: "✓", color: "success" },
@@ -45,6 +51,11 @@ const STATUS_ICON: Record<AgentStatus, { icon: string; color: "accent" | "succes
   aborted: { icon: "✗", color: "error" },
   stopped: { icon: "■", color: "dim" },
 };
+
+/** The color a status is marked with, or undefined for a status this table does not know. */
+export function statusColor(status: string | undefined): StatusColor | undefined {
+  return STATUS_ICON[status as AgentStatus]?.color;
+}
 
 /** Colored icon for an agent status, or a plain ▸ when no status is known yet.
  * When agentType has a configured color, the icon is tinted with that color
@@ -120,6 +131,22 @@ export function formatMs(ms: number): string {
   return parts.join(" ");
 }
 
+/** Omit durations below 100ms. */
+export function formatToolDuration(ms: number): string | undefined {
+  if (ms < 100) return undefined;
+
+  const elapsedMs = Math.round(ms);
+  const seconds = elapsedMs / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+
+  const totalSeconds = Math.floor(seconds);
+  const minutes = Math.floor(totalSeconds / 60);
+  const remainder = totalSeconds % 60;
+  if (minutes < 60) return `${minutes}m ${remainder}s`;
+
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${remainder}s`;
+}
+
 /** Visibility flags for stats parts. All default to true. */
 export interface StatsVisibility {
   showTools?: boolean;
@@ -131,6 +158,31 @@ export interface StatsVisibility {
   showTime?: boolean;
   showModel?: boolean;
   showThinking?: boolean;
+}
+
+/**
+ * The stats `buildStatsParts` reads, built once for every surface that shows a record's usage. A
+ * settled record shows the percent captured at completion, never a live re-read; an active one reads
+ * its session. A caller with its own sample (the running card) passes it.
+ */
+export function recordStatsArgs(a: AgentRecord, contextPercent: number | null = settledOrLivePercent(a)) {
+  return {
+    toolUses: a.stats.toolUses,
+    turnCount: a.stats.turnCount,
+    maxTurns: a.stats.maxTurns,
+    input: a.stats.lifetimeUsage.input,
+    output: a.stats.lifetimeUsage.output,
+    contextPercent,
+    compactions: a.stats.compactionCount,
+    cost: a.stats.lifetimeUsage.cost,
+    durationMs: (a.lifecycle.completedAt ?? Date.now()) - a.lifecycle.startedAt,
+  };
+}
+
+/** The completion sample is an end state; once settled, later session readings cannot change it. */
+function settledOrLivePercent(a: AgentRecord): number | null {
+  if (!isActiveRecord(a) || !a.execution.session) return a.stats.contextPercent ?? null;
+  return getSessionContextPercent(a.execution.session);
 }
 
 /**
@@ -174,6 +226,69 @@ export function getDisplayName(type: SubagentType, fallback = "Agent"): string {
   return config?.displayName ?? config?.name ?? fallback;
 }
 
+/** What a Workflow run is called: its workflow's name, and the fact that it is a run of one. */
+export function workflowDisplayName(workflow: WorkflowRunInfo): string {
+  return `${workflow.name} workflow`;
+}
+
+/** The node a run is inside now, named by its own name: a node inside a Workflow call is addressed by
+ * its callers (`build.simplify`), and the row shows only the node it names. */
+export function workflowCurrentNode(workflow: WorkflowRunInfo): string | undefined {
+  let current: string | undefined;
+  for (const item of workflow.items ?? []) {
+    if (item.type !== "node-status" || item.node === null || item.node === "") continue;
+    if (item.status === "dispatched" || item.status === "retry") current = item.node;
+    else if (current === item.node) current = undefined;
+  }
+  return current?.slice(current.lastIndexOf(".") + 1);
+}
+
+/**
+ * The name a record's row calls it. A Workflow run names its workflow and says what it is: no agent
+ * config stands behind it, so the agent naming would call every run "Agent". Every other record
+ * keeps the name the surface already used for it, passed in as `name`.
+ */
+export function recordDisplayName(record: AgentRecord, name: string): string {
+  return record.workflow ? workflowDisplayName(record.workflow) : name;
+}
+
+/** A record's one-line description: the task it was handed, then the endpoint a Workflow run went to.
+ * The Workflow tool hands a run no description, so its task is the first meaningful line of its prompt;
+ * its `display.description` is that endpoint, never a description of its task. */
+export function recordDescription(record: AgentRecord): string {
+  if (!record.workflow) return plainText(record.display.description);
+  const task = plainText(firstPromptLine(record.workflow.prompt).trim());
+  return [task, plainText(record.display.description)].filter(Boolean).join("  ");
+}
+
+/** The row one record paints for itself: its id, what it is, and its lifecycle status. Nothing else
+ * may stand where the status is, because a live run's state is the record's, not a surface's guess. */
+function recordRow(record: AgentRecord): string {
+  const shortId = record.id.slice(0, SHORT_ID_LENGTH);
+  return `${shortId} (${recordDisplayName(record, record.display.type)}) ${record.lifecycle.status}`;
+}
+
+/** The record's row with its live note riding it, in the one shape every surface joins them in. A
+ * surface that budgets one physical row asks for `oneLine`; one with no row budget prints the note
+ * exactly as its writer left it. `extras` is text that follows the status, before the note. */
+export function notedRow(
+  record: AgentRecord,
+  { oneLine = false, extras = "" }: { oneLine?: boolean; extras?: string } = {},
+): string {
+  const row = `${recordRow(record)}${extras}`;
+  const note = record.workflow?.note;
+  if (!note) return row;
+  return `${row} ${oneLine ? oneRowText(note) : note}`;
+}
+
+/** Every non-empty line of `text`, folded onto one. */
+function oneRowText(text: string): string {
+  return text
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .join(" ");
+}
+
 /** Colored bullet prefix for agent names in pickers/menus.
  * Returns "• " with agent color when showAgentColors is ON and agent has a configured color,
  * or empty string when colors are off or agent has no color. */
@@ -199,18 +314,60 @@ const TOOL_DISPLAY: Record<string, string> = {
   find: "searching",
 };
 
-export function describeActivity(activeTools: Map<string, string>, responseText?: string): string {
+/** Most programs listed for a running bash call; the rest collapse into "+N". */
+const MAX_LISTED_PROGRAMS = 4;
+
+/**
+ * "sleep ×10, make, tsc +2" — one process per entry in, distinct names out (in first-seen order)
+ * with a ×count when more than one runs; the first MAX_LISTED_PROGRAMS names, then how many more names.
+ */
+export function formatPrograms(programs: readonly string[]): string {
+  const counts = new Map<string, number>();
+  for (const name of programs) counts.set(name, (counts.get(name) ?? 0) + 1);
+  const entries = [...counts].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name));
+  const shown = entries.slice(0, MAX_LISTED_PROGRAMS).join(", ");
+  const hidden = entries.length - MAX_LISTED_PROGRAMS;
+  return hidden > 0 ? `${shown} +${hidden}` : shown;
+}
+
+/** What the widget knows about the `bash` calls behind a "running command" activity part. */
+export interface BashActivity {
+  /** Programs the call has started; absent when unknown, empty when nothing is spawned yet. */
+  programs?: readonly string[];
+  /** Age of the oldest running call (ms); hidden below a second so it doesn't flicker in. */
+  elapsedMs?: number;
+}
+
+export function describeActivity(activeTools: Map<string, string>, responseText?: string, bash?: BashActivity): string {
   if (activeTools.size > 0) {
-    const groups = new Map<string, number>();
+    // Grouped by the translated label, so tools sharing one label ("searching") still count together.
+    // Each group remembers whether a `bash` call contributed to it, which is what decides where the
+    // sampled programs and the elapsed time go: a label alone cannot tell bash from another tool.
+    const groups = new Map<string, { count: number; bash: boolean }>();
     for (const toolName of activeTools.values()) {
       const action = TOOL_DISPLAY[toolName] ?? toolName;
-      groups.set(action, (groups.get(action) ?? 0) + 1);
+      const group = groups.get(action) ?? { count: 0, bash: false };
+      group.count += 1;
+      group.bash = group.bash || toolName === "bash";
+      groups.set(action, group);
     }
 
+    // Elapsed time of the oldest running bash call; hidden below a second so it doesn't flicker in.
+    const elapsed = bash?.elapsedMs !== undefined && bash.elapsedMs >= 1000 ? ` (${formatMs(bash.elapsedMs)})` : "";
+    const programs = bash?.programs;
     const parts: string[] = [];
-    for (const [action, count] of groups) {
-      if (count > 1) {
-        parts.push(`${action} ${count} ${action === "searching" ? "patterns" : "files"}`);
+    for (const [action, group] of groups) {
+      if (group.bash) {
+        parts.push(
+          // The programs already say what is running; a count adds nothing.
+          programs && programs.length > 0
+            ? `running: ${formatPrograms(programs)}${elapsed}`
+            : group.count > 1
+              ? `running ${group.count} commands${elapsed}`
+              : `${action}${elapsed}`,
+        );
+      } else if (group.count > 1) {
+        parts.push(`${action} ${group.count} ${action === "searching" ? "patterns" : "files"}`);
       } else {
         parts.push(action);
       }
@@ -235,15 +392,6 @@ export function fgPreservingNestedStyles(theme: Theme, color: string, text: stri
     color,
     text.replace(/\u001b\[(?:0|39)m/g, (reset) => `${reset}${styleStart}`),
   );
-}
-
-export function buildInvocationTags(invocation: AgentInvocation | undefined): string[] {
-  const tags: string[] = [];
-  if (!invocation) return [];
-  if (invocation.thinkingLevel) tags.push(`thinking: ${invocation.thinkingLevel}`);
-  if (invocation.runInBackground) tags.push("background");
-  if (invocation.maxTurns != null) tags.push(`max turns: ${invocation.maxTurns}`);
-  return tags;
 }
 
 /** Build the visible model/thinking parts (no parentheses) for widget display.
@@ -298,6 +446,14 @@ export function resolveAgentModelThinking(a: AgentRecord, style: "id" | "name"):
   return { model, thinking };
 }
 
+/** Where a record lives, as the card's metadata line shows it: worktree, then output file. */
+export function buildLocationParts(a: AgentRecord): string[] {
+  const parts: string[] = [];
+  if (a.display.worktreeLabel) parts.push(`@${a.display.worktreeLabel}`);
+  if (a.display.outputFile) parts.push(`tail -f ${a.display.outputFile}`);
+  return parts;
+}
+
 /** Build metadata line parts for an agent record.
  * Model/thinking is included (bare format, no parentheses) only when
  * modelThinkingPlacement is "metadata". With "header" placement it stays
@@ -309,19 +465,11 @@ export function buildMetadataLineParts(
   statsVisibility?: StatsVisibility,
   modelThinkingPlacement: ModelThinkingPlacement = "header",
 ): string[] {
-  const parts: string[] = [];
-
+  const leading: string[] = [];
   if (modelThinkingPlacement === "metadata") {
     const { model, thinking } = resolveAgentModelThinking(a, modelDisplayStyle);
-    const modelThinkingParts = buildModelThinkingParts(model, thinking, statsVisibility);
-    if (modelThinkingParts.length > 0) {
-      parts.push(modelThinkingParts.join(" • "));
-    }
+    const parts = buildModelThinkingParts(model, thinking, statsVisibility);
+    if (parts.length > 0) leading.push(parts.join(" • "));
   }
-
-  if (a.display.worktreeLabel) parts.push(`@${a.display.worktreeLabel}`);
-
-  if (a.display.outputFile) parts.push(`tail -f ${a.display.outputFile}`);
-
-  return parts;
+  return [...leading, ...buildLocationParts(a)];
 }

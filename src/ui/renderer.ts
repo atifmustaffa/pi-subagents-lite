@@ -4,19 +4,22 @@
  * Extracted from index.ts to separate display concerns from extension wiring.
  */
 
-import { Box, Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
+import { Box, Container, Markdown, Spacer, Text, TruncatedText, type Component } from "@earendil-works/pi-tui";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import type { TextContent, ImageContent } from "@earendil-works/pi-ai";
 import type { SubagentMessageDetails } from "../agents/parent-message.ts";
-import type { Theme } from "./types.ts";
+import type { Theme, ToolBg } from "./types.ts";
 import {
   buildStatsParts,
   formatMs,
   getDisplayName,
   buildModelThinkingTag,
   resolveModelLabel,
+  statusColor,
   statusIcon,
 } from "./format.ts";
+import { plainText } from "./sanitize.ts";
+import { makeMarkdownTheme } from "./markdown-theme.ts";
 import { getManager } from "../shell.ts";
 
 // --- Stats rendering helpers ---
@@ -27,7 +30,7 @@ export function agentNameLabel(
   theme: Theme,
   modelDisplayStyle: "id" | "name" = "id",
 ): string {
-  const typeName = getDisplayName((d.type as string) || "");
+  const typeName = (d.displayName as string) || getDisplayName((d.type as string) || "");
   const tag = modelTag(d, theme, modelDisplayStyle);
   return tag ? `${theme.bold(typeName)} ${theme.fg("dim", tag)}` : theme.bold(typeName);
 }
@@ -82,85 +85,57 @@ export function cleanupInvalidations(): void {
 
 // --- Agent tool renderers ---
 
+/** Final-answer body shared by the Agent and Workflow tool cards and the settlement card. Text is
+ * untrusted, so controls are stripped before Markdown; `role` paints a failed card's reason where the
+ * host has no error colour. */
+export function renderFinalResultBody(text: string, theme: Theme, role?: "error"): Component {
+  return new Markdown(
+    plainText(text),
+    2,
+    0,
+    makeMarkdownTheme(theme),
+    role ? { color: (t) => theme.fg(role, t) } : undefined,
+  );
+}
+
+/** The collapsed reply-preview row, rendered from the field the producer wrote. Undefined for a message
+ * stored before the field existed, and for an agent that said nothing. */
+function replyRow(d: Record<string, unknown>, theme: Theme): TruncatedText | undefined {
+  const preview = d.replyPreview;
+  if (typeof preview !== "string" || !preview) return undefined;
+  return new TruncatedText(`  ${theme.fg("toolOutput", preview)}`, 0, 0);
+}
+
 /** Render the Agent tool call line (e.g., "▸ Agent (model)"). */
 export function renderAgentToolCall(
   args: Record<string, unknown>,
   theme: Theme,
   context?: { state?: Record<string, unknown>; toolCallId?: string },
 ): Text {
-  const typeName = getDisplayName((args.agent as string) || "");
-  const label = typeName || "Agent";
+  const type = (args.agent as string) || undefined;
+  const label = getDisplayName(type ?? "") || "Agent";
+  const state = context?.state;
+  const isBackground = args.run_in_background === true || state?.isBackground === true;
 
-  // Background agents: show live status from manager, fallback to queued state
-  // Check args.run_in_background (initial render) OR context.state.isBackground (re-render after result)
-  const isBackground = args.run_in_background === true || context?.state?.isBackground === true;
-  let icon: string;
-
-  if (isBackground) {
-    // Look up live status from manager using stored agentId
-    // Try context.state first, then toolCallId from manager records
-    let agentId = context?.state?.agentId as string | undefined;
-    if (!agentId) {
-      // Find agent by toolCallId from context
-      const toolCallId = context?.toolCallId as string | undefined;
-      if (toolCallId) {
-        const manager = getManager();
-        if (manager) {
-          const record = manager.listAgents().find((r) => r.display.toolCallId === toolCallId);
-          if (record) {
-            agentId = record.id;
-            if (context?.state) {
-              context.state.agentId = agentId;
-              context.state.isBackground = true;
-            }
-          }
-        }
-      }
+  // Once a result identifies the record, look it up by id. Before then, the call id can link it.
+  const agentId = state?.agentId as string | undefined;
+  let record = agentId ? getManager()?.getRecord(agentId) : undefined;
+  const toolCallId = context?.toolCallId;
+  if (!agentId && toolCallId) {
+    record = getManager()
+      ?.listAgents()
+      .find((r) => r.display.toolCallId === toolCallId);
+    if (record && state) {
+      state.agentId = record.id;
+      if (isBackground) state.isBackground = true;
     }
-    const liveRecord = agentId ? getManager()?.getRecord(agentId) : undefined;
-    const status = liveRecord?.lifecycle.status ?? "queued";
-    icon = statusIcon(status, theme, (args.agent as string) || undefined);
-    let text = `${icon} ${theme.fg("accent", theme.bold(label))}`;
-
-    const modelOverride = args._modelOverride as string | undefined;
-    if (modelOverride) {
-      text += ` (${modelOverride})`;
-    }
-
-    return new Text(text, 0, 0);
-  } else {
-    // Foreground agents: look up live status from manager using stored agentId
-    let agentId = context?.state?.agentId as string | undefined;
-    if (!agentId) {
-      // Find agent by toolCallId from context
-      const toolCallId = context?.toolCallId as string | undefined;
-      if (toolCallId) {
-        const manager = getManager();
-        if (manager) {
-          const record = manager.listAgents().find((r) => r.display.toolCallId === toolCallId);
-          if (record) {
-            agentId = record.id;
-            if (context?.state) {
-              context.state.agentId = agentId;
-            }
-          }
-        }
-      }
-    }
-    const liveRecord = agentId ? getManager()?.getRecord(agentId) : undefined;
-    const status = liveRecord?.lifecycle.status;
-    icon = statusIcon(status, theme, (args.agent as string) || undefined);
   }
 
-  // Build the call line text
-  let text = `${icon} ${theme.fg("accent", theme.bold(label))}`;
-
+  const status = record?.lifecycle.status ?? (isBackground ? "queued" : undefined);
+  const icon = statusIcon(status, theme, type);
   const modelOverride = args._modelOverride as string | undefined;
-  if (modelOverride) {
-    text += ` (${modelOverride})`;
-  }
-
-  return new Text(text, 0, 0);
+  const model = modelOverride ? ` (${modelOverride})` : "";
+  return new Text(`${icon} ${theme.fg("accent", theme.bold(label))}${model}`, 0, 0);
 }
 
 export function renderAgentToolResult(
@@ -169,8 +144,8 @@ export function renderAgentToolResult(
   theme: Theme,
   showCost: boolean,
   modelDisplayStyle: "id" | "name" = "id",
-  _context?: { state?: Record<string, unknown>; executionStarted?: boolean },
-): Text {
+  context?: { state?: Record<string, unknown>; executionStarted?: boolean; args?: Record<string, unknown> },
+): Component {
   const { expanded } = options;
   const text = result.content[0]?.type === "text" ? (result.content[0].text ?? "") : "";
   const d = result.details;
@@ -181,21 +156,37 @@ export function renderAgentToolResult(
     const statsLine = buildStatsLine(d, theme, showCost);
     const tag = modelTag(d, theme, modelDisplayStyle);
     const modelPart = tag ? `${theme.fg("dim", tag)}·` : "";
-    let lines = `  ${modelPart}${statsLine}\n  ${theme.fg("text", desc)}`;
-    if (expanded && text) {
-      lines +=
-        "\n" +
-        text
-          .split("\n")
-          .map((l) => `  ${l}`)
-          .join("\n");
+    const rows = new Container();
+    rows.addChild(new Text(`  ${modelPart}${statsLine}\n  ${theme.fg("text", desc)}`, 0, 0));
+    if (expanded && text) rows.addChild(renderFinalResultBody(text, theme));
+    if (!expanded) {
+      const reply = replyRow(d, theme);
+      if (reply) rows.addChild(reply);
     }
-    return new Text(lines, 0, 0);
+    return rows;
   }
 
-  // Background agents — description only (icon + status are in the call line)
-  // The call renderer handles the icon and status text
-  return new Text(desc ? `  ${theme.fg("text", desc)}` : "", 0, 0);
+  // Pi turns a thrown call into an error result without agent details.
+  if (result.isError) return new Text(`${theme.fg("error", "✗")} ${plainText(text)}`, 0, 0);
+
+  // Background agents — description (icon + status are in the call line, rendered by the call renderer);
+  // expanded, also the model, the agent id and the prompt the agent was launched with.
+  const lines = desc ? [`  ${theme.fg("text", desc)}`] : [];
+  if (expanded && d) {
+    const model = [
+      resolveModelLabel(modelDisplayStyle, d.modelName as string | undefined, d.modelId as string | undefined),
+      d.thinkingLevel as string | undefined,
+    ]
+      .filter(Boolean)
+      .join(" • ");
+    if (model) lines.push(`  ${theme.fg("dim", `model: ${model}`)}`);
+    if (typeof d.agentId === "string") lines.push(`  ${theme.fg("dim", `agent id: ${d.agentId}`)}`);
+    const prompt = context?.args?.prompt;
+    if (typeof prompt === "string" && prompt.trim()) {
+      lines.push("", ...prompt.split("\n").map((l) => `  ${l}`));
+    }
+  }
+  return new Text(lines.join("\n"), 0, 0);
 }
 
 /**
@@ -265,6 +256,21 @@ export function renderSubagentMessage(
 
 // --- Message renderer — subagent-result ---
 
+/** The card's dim path rows in order, omitting whatever the details don't carry. */
+function pathRows(d: Record<string, unknown> | undefined, theme: Theme): string {
+  const outputFile = d?.outputFile;
+  const worktreePath = d?.worktreePath;
+  const rows: string[] = [];
+  if (typeof outputFile === "string" && outputFile) rows.push(`  ${theme.fg("dim", `tail -f ${outputFile}`)}`);
+  if (typeof worktreePath === "string" && worktreePath) rows.push(`  ${theme.fg("dim", `worktree: ${worktreePath}`)}`);
+  return rows.join("\n");
+}
+
+/** A Workflow card is already settled. Its fill distinguishes failure, not stopped from completed. */
+function workflowCardBackground(status: string | undefined): ToolBg {
+  return statusColor(status) === "error" ? "toolErrorBg" : "toolSuccessBg";
+}
+
 /** Render a subagent-result message injected after background agent completion. */
 export function renderSubagentResult(
   message: { content?: string; details?: Record<string, unknown> },
@@ -279,44 +285,46 @@ export function renderSubagentResult(
 
   const d = message.details;
   const text = (message.content as string)?.trim() || "";
+  const isWorkflow = d?.kind === "workflow";
+  const title = isWorkflow
+    ? theme.fg("toolTitle", theme.bold("Workflow Result"))
+    : theme.fg("customMessageLabel", "Subagent Result");
 
   const inner = new Container();
-  inner.addChild(new Text(theme.fg("customMessageLabel", "Subagent Result"), 0, 0));
+  inner.addChild(new Text(title, 0, 0));
   inner.addChild(new Spacer(1));
 
-  if (d && d.turnCount != null) {
-    const icon = statusIcon(d.status as string, theme, (d.type as string) || undefined);
+  // One card for every settlement message. The stats row is the only part a message may not carry:
+  // a remote run has no usage accounting, so its details ask for none and its card says nothing about
+  // turns, tokens or cost rather than inventing zeros.
+  const statsLine = d && d.turnCount != null ? buildStatsLine(d, theme, showCost) : "";
+  const status = (d?.status as string | undefined) ?? "completed";
+  const icon = statusIcon(status, theme, (d?.type as string) || undefined);
+  const namePart = d ? agentNameLabel(d, theme, modelDisplayStyle) : "";
+  const description = typeof d?.description === "string" ? d.description : "";
+  const head = [
+    `${icon}${namePart ? ` ${namePart}` : ""}${statsLine ? `·${statsLine}` : ""}`,
+    description === "" ? "" : `  ${theme.fg("text", description)}`,
+  ];
+  inner.addChild(new Text(head.filter((row) => row !== "").join("\n"), 0, 0));
 
-    const namePart = agentNameLabel(d, theme, modelDisplayStyle);
-    const statsLine = buildStatsLine(d, theme, showCost);
-    const description = typeof d.description === "string" ? d.description : "";
-    let headerLine = `${icon} ${namePart}·${statsLine}\n  ${theme.fg("text", description)}`;
-    if (typeof d.outputFile === "string" && d.outputFile) {
-      headerLine += `\n  ${theme.fg("dim", `tail -f ${d.outputFile}`)}`;
-    }
-    if (typeof d.worktreePath === "string" && d.worktreePath) {
-      headerLine += `\n  ${theme.fg("dim", `worktree: ${d.worktreePath}`)}`;
-    }
-    inner.addChild(new Text(headerLine, 0, 0));
-
-    if (expanded && text) {
-      inner.addChild(new Spacer(1));
-      inner.addChild(
-        new Text(
-          text
-            .split("\n")
-            .map((l) => `  ${l}`)
-            .join("\n"),
-          0,
-          0,
-        ),
-      );
-    }
-  } else {
-    inner.addChild(new Text(buildFallbackResultLine(d, theme, modelDisplayStyle), 0, 0));
+  if (!expanded) {
+    const reply = replyRow(d ?? {}, theme);
+    if (reply) inner.addChild(reply);
   }
 
-  const box = new Box(1, 1, (t) => theme.bg("customMessageBg", t));
+  const pathLines = pathRows(d, theme);
+  if (pathLines) {
+    inner.addChild(new Text(pathLines, 0, 0));
+  }
+
+  if (expanded && text) {
+    inner.addChild(new Spacer(1));
+    inner.addChild(renderFinalResultBody(text, theme));
+  }
+
+  const background = isWorkflow ? workflowCardBackground(status) : "customMessageBg";
+  const box = new Box(1, 1, (t) => theme.bg(background, t));
   box.addChild(inner);
 
   const outer = new Container();
@@ -324,25 +332,4 @@ export function renderSubagentResult(
   outer.addChild(box);
   outer.addChild(new Spacer(1));
   return outer;
-}
-
-function buildFallbackResultLine(
-  d: Record<string, unknown> | undefined,
-  theme: Theme,
-  modelDisplayStyle: "id" | "name" = "id",
-): string {
-  const icon = statusIcon("completed", theme, (d?.type as string) || undefined);
-  let line = icon;
-  if (d?.type) {
-    line += ` ${agentNameLabel(d, theme, modelDisplayStyle)}`;
-  }
-  const desc = typeof d?.description === "string" ? d.description : "";
-  if (desc) line += `\n  ${theme.fg("text", desc)}`;
-  if (typeof d?.outputFile === "string" && d.outputFile) {
-    line += `\n  ${theme.fg("dim", `tail -f ${d.outputFile}`)}`;
-  }
-  if (typeof d?.worktreePath === "string" && d.worktreePath) {
-    line += `\n  ${theme.fg("dim", `worktree: ${d.worktreePath}`)}`;
-  }
-  return line;
 }

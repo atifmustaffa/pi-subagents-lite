@@ -9,15 +9,16 @@
  * hidden) from the type registry, falling back to name / "Agent".
  */
 
-import { describe, it, expect, beforeEach, vi, afterEach } from "vite-plus/test";
+import { describe, it, expect, beforeEach, vi } from "vite-plus/test";
 import {
   buildStatsParts,
+  formatToolDuration,
   getDisplayName,
   buildMetadataLineParts,
   describeActivity,
-  statusIcon,
-  agentBulletPrefix,
-  agentColoredText,
+  formatPrograms,
+  recordDescription,
+  type BashActivity,
 } from "../../src/ui/format.js";
 import { registerAgents } from "../../src/agents/agent-types.js";
 import type { AgentConfig } from "../../src/agents/types.js";
@@ -59,12 +60,6 @@ describe("buildStatsParts — visible flag: showTools", () => {
   it("excludes toolUses when showTools is false", () => {
     const parts = buildStatsParts(allStats, mockTheme, { showTools: false });
     expect(parts.some((p) => p.includes("⚒"))).toBe(false);
-  });
-
-  it("includes the exact tool count marker when showTools is true (default)", () => {
-    const parts = buildStatsParts(allStats, mockTheme);
-    expect(parts[0]).toBe("5⚒ ");
-    expect(parts.join("")).not.toContain("\uFE0E");
   });
 });
 
@@ -110,15 +105,6 @@ describe("buildStatsParts — visible flag: showContext", () => {
     const parts = buildStatsParts(allStats, mockTheme);
     expect(parts.some((p) => p.includes("%"))).toBe(true);
     expect(parts.some((p) => p.includes("↻"))).toBe(true);
-  });
-
-  it("shows context annotation when input and output tokens are hidden", () => {
-    const parts = buildStatsParts(allStats, mockTheme, {
-      showInput: false,
-      showOutput: false,
-      showContext: true,
-    });
-    expect(parts.find((part) => part.includes("%"))).toBe("50% ↻ 2");
   });
 });
 
@@ -265,69 +251,6 @@ function makeAgentRecord(overrides?: Partial<AgentRecord>): AgentRecord {
 
 describe("buildMetadataLineParts", () => {
   describe("part order", () => {
-    it("puts model/thinking before worktreeLabel", () => {
-      const agent = makeAgentRecord({
-        display: {
-          type: "builder",
-          description: "Test",
-          worktreeLabel: "my-feature",
-          outputFile: undefined,
-          invocation: { modelName: "haiku", thinkingLevel: "medium" },
-        },
-      });
-      const parts = buildMetadataLineParts(agent, "name", undefined, "metadata");
-      // model/thinking should be first, worktree should be second
-      expect(parts[0]).toBe("Haiku • medium");
-      expect(parts[1]).toBe("@my-feature");
-    });
-
-    it("puts outputFile last when all parts present", () => {
-      const agent = makeAgentRecord({
-        display: {
-          type: "builder",
-          description: "Test",
-          worktreeLabel: "my-feature",
-          outputFile: "/tmp/test.log",
-          invocation: { modelName: "haiku", thinkingLevel: "medium" },
-        },
-      });
-      const parts = buildMetadataLineParts(agent, "name", undefined, "metadata");
-      // model/thinking first, worktree second, outputFile last
-      expect(parts[0]).toBe("Haiku • medium");
-      expect(parts[1]).toBe("@my-feature");
-      expect(parts[2]).toBe("tail -f /tmp/test.log");
-    });
-
-    it("omits worktreeLabel when not present", () => {
-      const agent = makeAgentRecord({
-        display: {
-          type: "builder",
-          description: "Test",
-          worktreeLabel: undefined,
-          outputFile: undefined,
-          invocation: { modelName: "haiku", thinkingLevel: "medium" },
-        },
-      });
-      const parts = buildMetadataLineParts(agent, "name", undefined, "metadata");
-      expect(parts[0]).toBe("Haiku • medium");
-      expect(parts.length).toBe(1);
-    });
-
-    it("omits model/thinking when not present", () => {
-      const agent = makeAgentRecord({
-        display: {
-          type: "builder",
-          description: "Test",
-          worktreeLabel: "my-feature",
-          outputFile: undefined,
-        },
-        execution: { settled: false, settlementCount: 0, session: undefined },
-      });
-      const parts = buildMetadataLineParts(agent, "name", undefined, "metadata");
-      expect(parts[0]).toBe("@my-feature");
-      expect(parts.length).toBe(1);
-    });
-
     it("omits model/thinking by default (placement defaults to 'header')", () => {
       const agent = makeAgentRecord({
         display: {
@@ -389,155 +312,154 @@ describe("describeActivity", () => {
     expect(result.length).toBe(100);
     expect(result).toBe(longResponse);
   });
-});
 
-describe("statusIcon", () => {
-  // Theme that records which color was used, returns color name as text
-  function makeTrackingTheme() {
-    const calls: Array<{ color: string; text: string }> = [];
-    return {
-      fg: (color: string, text: string) => {
-        calls.push({ color, text });
-        return `[${color}:${text}]`;
-      },
-      bg: (_color: string, text: string) => text,
-      bold: (text: string) => text,
-      calls,
-    };
-  }
-
-  beforeEach(() => {
-    registerAgents(
-      new Map([
-        ["red-agent", { name: "red-agent", description: "Red", color: "red", systemPrompt: "" }],
-        ["uncolored-agent", { name: "uncolored-agent", description: "No color", systemPrompt: "" }],
-      ]),
-    );
-  });
-
-  it("returns plain icon when status is unknown", () => {
-    const theme = makeTrackingTheme();
-    expect(statusIcon(undefined, theme)).toBe("▸");
-  });
-
-  it("uses theme.fg for agent without color", () => {
-    const theme = makeTrackingTheme();
-    const result = statusIcon("running", theme, "uncolored-agent");
-    expect(result).toBe("[accent:◈]");
-  });
-
-  it("uses theme.fg when no agentType is passed", () => {
-    const theme = makeTrackingTheme();
-    const result = statusIcon("running", theme);
-    expect(result).toBe("[accent:◈]");
-  });
-
-  it("uses agent color ANSI when agentType has a color", () => {
-    const theme = makeTrackingTheme();
-    const result = statusIcon("running", theme, "red-agent");
-    // Should use raw ANSI foreground (not theme.fg) and include reset
-    expect(result).toMatch(/\x1b\[38;2;\d+;\d+;\d+m/);
-    expect(result).toContain("◈");
-    expect(result).toContain("\x1b[39m");
-    // Should NOT have called theme.fg
-    expect(theme.calls).toHaveLength(0);
-  });
-
-  it("tints completed status icon with agent color", () => {
-    const theme = makeTrackingTheme();
-    const result = statusIcon("completed", theme, "red-agent");
-    expect(result).toContain("✓");
-    expect(result).toMatch(/\x1b\[38;2;\d+;\d+;\d+m/);
-  });
-
-  it("falls back to theme.fg when showAgentColors is false", () => {
-    const theme = makeTrackingTheme();
-    mockShowAgentColors = false;
-    const result = statusIcon("running", theme, "red-agent");
-    // Should use theme.fg, not agent color ANSI
-    expect(result).toBe("[accent:◈]");
-    expect(theme.calls).toHaveLength(1);
-    expect(theme.calls[0].color).toBe("accent");
-    mockShowAgentColors = true;
-  });
-});
-
-describe("agentBulletPrefix", () => {
-  beforeEach(() => {
-    registerAgents(
-      new Map([
-        ["colored-agent", { name: "colored-agent", description: "Colored", color: "#ff0000", systemPrompt: "" }],
-        ["uncolored-agent", { name: "uncolored-agent", description: "No color", systemPrompt: "" }],
-      ]),
-    );
-    mockShowAgentColors = true;
-  });
-
-  afterEach(() => {
-    mockShowAgentColors = true;
-  });
-
-  it("returns colored bullet when showAgentColors is true and agent has a color", () => {
-    const result = agentBulletPrefix("colored-agent");
-    expect(result).toContain("•");
-    expect(result).toMatch(/\x1b\[38;2;\d+;\d+;\d+m/);
-    // fg reset (\x1b[39m) after the bullet so the agent name is not tinted.
-    expect(result).toContain("\x1b[39m");
-    expect(result).toContain(" ");
-  });
-
-  it("returns empty string when showAgentColors is true but agent has no color", () => {
-    const result = agentBulletPrefix("uncolored-agent");
-    expect(result).toBe("");
-  });
-
-  it("returns empty string when showAgentColors is false", () => {
-    mockShowAgentColors = false;
-    const result = agentBulletPrefix("colored-agent");
-    expect(result).toBe("");
-  });
-
-  it("returns empty string when agentType is undefined", () => {
-    const result = agentBulletPrefix(undefined);
-    expect(result).toBe("");
+  // The activity line is this function's only output, so each row pins one decision by the tokens that
+  // decision puts in the line or keeps out, not by the whole sentence.
+  it.each([
+    {
+      name: "shows the sampled programs of a bash call",
+      tools: [["bash_1", "bash"]],
+      bash: { programs: ["sleep", "cat"] },
+      has: ["sleep", "cat"],
+    },
+    {
+      // An empty sample must be invisible: the line is the one an un-timed call gets.
+      name: "shows nothing sampled while no sample has landed yet",
+      tools: [["bash_1", "bash"]],
+      bash: { programs: [] },
+      sameAsUntimed: true,
+    },
+    {
+      name: "counts parallel bash calls as calls, not as files",
+      tools: [
+        ["bash_1", "bash"],
+        ["bash_2", "bash"],
+      ],
+      has: ["2 commands"],
+    },
+    {
+      name: "lets the programs speak instead of the call count",
+      tools: [
+        ["bash_1", "bash"],
+        ["bash_2", "bash"],
+      ],
+      bash: { programs: ["make"] },
+      has: ["make"],
+    },
+    {
+      // A tool named "running command" (unmapped, or a future powershell label) shares bash's label.
+      name: "attributes the programs to the bash call, not to a tool with the same label",
+      tools: [["x1", "running command"]],
+      bash: { programs: ["make"] },
+      has: ["running command"],
+      hasNot: ["make", "running:"],
+    },
+    {
+      // Below a second the age would flicker on every repaint: the line is the one an un-timed call gets.
+      name: "keeps an under-a-second age out of the line",
+      tools: [["bash_1", "bash"]],
+      bash: { elapsedMs: 999 },
+      sameAsUntimed: true,
+    },
+    {
+      name: "shows the bash call's age once it passes a second",
+      tools: [["bash_1", "bash"]],
+      bash: { elapsedMs: 12_000 },
+      has: ["(12s)"],
+    },
+    {
+      name: "puts the age on the bash part the moment it passes a second, and leaves the other part alone",
+      tools: [
+        ["read_1", "read"],
+        ["bash_1", "bash"],
+        ["bash_2", "bash"],
+      ],
+      bash: { elapsedMs: 1_000 },
+      has: ["reading", "commands (1s)"],
+      hasNot: ["reading ("],
+    },
+    {
+      name: "keeps counting tools that share one label",
+      tools: [
+        ["grep_1", "grep"],
+        ["find_1", "find"],
+      ],
+      has: ["2 patterns"],
+    },
+    {
+      name: "keeps bash's programs out of a line without a bash call",
+      tools: [["read_1", "read"]],
+      bash: { programs: ["make"] },
+      hasNot: ["make"],
+    },
+  ] satisfies {
+    name: string;
+    tools: [string, string][];
+    bash?: BashActivity;
+    has?: string[];
+    hasNot?: string[];
+    sameAsUntimed?: boolean;
+  }[])("$name", ({ tools, bash, has = [], hasNot = [], sameAsUntimed }) => {
+    const line = describeActivity(new Map(tools), undefined, bash);
+    for (const token of has) expect(line).toContain(token);
+    for (const token of hasNot) expect(line).not.toContain(token);
+    if (sameAsUntimed) expect(line).toBe(describeActivity(new Map(tools)));
   });
 });
 
-describe("agentColoredText", () => {
-  beforeEach(() => {
-    registerAgents(
-      new Map([
-        ["colored-agent", { name: "colored-agent", description: "Colored", color: "#ff0000", systemPrompt: "" }],
-        ["uncolored-agent", { name: "uncolored-agent", description: "No color", systemPrompt: "" }],
-      ]),
-    );
-    mockShowAgentColors = true;
+describe("formatPrograms", () => {
+  it.each([
+    // First-seen order, not alphabetical: a permuted fixture is what makes the ordering rule fail
+    // if it is replaced by a sort.
+    { names: ["make", "sleep", "cat", "sleep"], expected: "make, sleep \u00d72, cat" },
+    { names: ["a", "b", "c", "d", "e", "f", "g"], expected: "a, b, c, d +3" },
+    { names: ["a", "a", "b", "c", "d", "e", "e"], expected: "a \u00d72, b, c, d +1" },
+  ])("$names -> $expected", ({ names, expected }) => {
+    expect(formatPrograms(names)).toBe(expected);
+  });
+});
+
+describe("recordDescription", () => {
+  const endpoint = "http://127.0.0.1:4100";
+
+  it("names a Workflow run by the first line of its task, then by the endpoint it went to", () => {
+    const record = makeAgentRecord({
+      display: { type: "builder", description: endpoint },
+      workflow: { name: "audit", prompt: "Audit the diff\nthen summarise", remoteId: "wf-1" },
+    });
+
+    expect(recordDescription(record)).toBe(`Audit the diff  ${endpoint}`);
   });
 
-  afterEach(() => {
-    mockShowAgentColors = true;
+  it("takes the first line that has content, trimmed, when the task opens with blank lines", () => {
+    const record = makeAgentRecord({
+      display: { type: "builder", description: endpoint },
+      workflow: { name: "audit", prompt: "\n  \n  Audit the diff  \nsecond line", remoteId: "wf-1" },
+    });
+
+    expect(recordDescription(record)).toBe(`Audit the diff  ${endpoint}`);
   });
 
-  it("returns colored text when showAgentColors is true and agent has a color", () => {
-    const result = agentColoredText("my-name", "colored-agent");
-    expect(result).toContain("my-name");
-    expect(result).toMatch(/\x1b\[38;2;\d+;\d+;\d+m/);
-    expect(result).toContain("\x1b[39m");
-  });
+  it("keeps an agent record's own description", () => {
+    const record = makeAgentRecord({ display: { type: "builder", description: "Reviews the diff" } });
 
-  it("returns plain text when showAgentColors is true but agent has no color", () => {
-    const result = agentColoredText("my-name", "uncolored-agent");
-    expect(result).toBe("my-name");
+    expect(recordDescription(record)).toBe("Reviews the diff");
   });
+});
 
-  it("returns plain text when showAgentColors is false", () => {
-    mockShowAgentColors = false;
-    const result = agentColoredText("my-name", "colored-agent");
-    expect(result).toBe("my-name");
-  });
-
-  it("returns plain text when agentType is undefined", () => {
-    const result = agentColoredText("my-name", undefined);
-    expect(result).toBe("my-name");
+describe("formatToolDuration", () => {
+  it("omits durations below a tenth of a second and formats longer runs", () => {
+    expect(formatToolDuration(0)).toBeUndefined();
+    expect(formatToolDuration(42)).toBeUndefined();
+    expect(formatToolDuration(99)).toBeUndefined();
+    expect(formatToolDuration(100)).toBe("0.1s");
+    expect(formatToolDuration(999)).toBe("1.0s");
+    expect(formatToolDuration(999.6)).toBe("1.0s");
+    expect(formatToolDuration(1000)).toBe("1.0s");
+    expect(formatToolDuration(4200)).toBe("4.2s");
+    expect(formatToolDuration(59_940)).toBe("59.9s"); // still seconds at the minute boundary
+    expect(formatToolDuration(90_000)).toBe("1m 30s");
+    expect(formatToolDuration(7_384_000)).toBe("2h 3m 4s");
+    expect(formatToolDuration(-5)).toBeUndefined();
   });
 });

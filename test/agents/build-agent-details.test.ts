@@ -13,12 +13,8 @@ import type {
   AgentLifecycle,
   AgentRecord,
 } from "../../src/types.js";
-import { buildAgentDetails } from "../../src/agents/tool-execution.js";
+import { buildAgentDetails } from "../../src/record-result.js";
 import { asAgentSession } from "../pi-boundaries.js";
-
-// buildAgentDetails is a pure function. Importing tool-execution.ts is safe
-// without mocks because @earendil-works/pi-coding-agent has no top-level side
-// effects (getAgentDir is a runtime value import, but the package is side-effect free).
 
 /* ------------------------------------------------------------------ */
 /*  Tests                                                             */
@@ -26,7 +22,7 @@ import { asAgentSession } from "../pi-boundaries.js";
 
 describe("buildAgentDetails", () => {
   /** Overrides may be partial: makeRecord deep-merges each sub-object into the base. */
-  interface RecordOverrides extends Partial<Pick<AgentRecord, "id" | "result" | "error">> {
+  interface RecordOverrides extends Partial<Pick<AgentRecord, "id" | "result" | "error" | "workflow">> {
     lifecycle?: Partial<AgentLifecycle>;
     display?: Partial<AgentDisplayInfo>;
     execution?: Partial<AgentExecutionState>;
@@ -67,23 +63,14 @@ describe("buildAgentDetails", () => {
 
   // --- Baseline: no options (minimal) ---
 
-  it("returns only type and description when no options given", () => {
-    const record = makeRecord();
+  it("carries type, description and the reply preview, and no stats or status fields", () => {
+    const record = makeRecord({ result: "Fixed the flaky fetch test.\n\nRetries are capped now." });
     const details = buildAgentDetails(record);
 
     expect(details.type).toBe("builder");
     expect(details.description).toBe("Build something");
-    // Should NOT include stats or status fields
-    expect(details.turnCount).toBeUndefined();
-    expect(details.status).toBeUndefined();
-    expect(details.input).toBeUndefined();
-    expect(details.output).toBeUndefined();
-  });
-
-  it("returns only two keys when no options given", () => {
-    const record = makeRecord();
-    const details = buildAgentDetails(record);
-    expect(Object.keys(details)).toEqual(["type", "description"]);
+    // The exact key set is the absence check for every stats and status field.
+    expect(Object.keys(details)).toEqual(["type", "description", "replyPreview"]);
   });
 
   // --- includeStats ---
@@ -104,6 +91,21 @@ describe("buildAgentDetails", () => {
     expect(details.durationMs).toBeDefined();
     expect(details.compactions).toBe(1);
     expect(details.modelName).toBeUndefined(); // no invocation set
+  });
+
+  it("includeModel adds the model fields without the stats", () => {
+    const record = makeRecord({
+      display: {
+        type: "builder",
+        description: "Build something",
+        invocation: { modelName: "haiku", thinkingLevel: "high" },
+      },
+    });
+
+    const details = buildAgentDetails(record, { includeModel: true });
+
+    expect(Object.keys(details)).toEqual(["type", "description", "modelName", "modelId", "thinkingLevel"]);
+    expect(details).toMatchObject({ modelName: "haiku", modelId: "haiku", thinkingLevel: "high" });
   });
 
   it("computes input and output from lifetimeUsage", () => {
@@ -258,13 +260,6 @@ describe("buildAgentDetails", () => {
 
   // --- Edge cases ---
 
-  it("handles record with no invocation", () => {
-    const record = makeRecord({ display: { type: "builder", description: "Build something" } });
-    const details = buildAgentDetails(record, { includeStats: true });
-
-    expect(details.modelName).toBeUndefined();
-  });
-
   it("handles zero lifetimeUsage", () => {
     const record = makeRecord({
       stats: {
@@ -298,5 +293,70 @@ describe("buildAgentDetails", () => {
     const details = buildAgentDetails(record);
 
     expect(details.worktreePath).toBeUndefined();
+  });
+
+  // --- displayName: a Workflow run's snapshot names the run itself ---
+
+  it("names a Workflow run's snapshot by the workflow, not by the agent naming", () => {
+    const record = makeRecord({
+      display: { type: "audit", description: "audit the diff" },
+      workflow: { name: "audit", prompt: "audit the diff", remoteId: "wf-1", progress: [] },
+    });
+
+    expect(buildAgentDetails(record, { includeStatus: true }).displayName).toBe("audit workflow");
+  });
+
+  // --- replyPreview: the collapsed result surfaces read this field, never the composed text ---
+
+  it("carries the reply's opening line", () => {
+    const record = makeRecord({
+      result: "Vendor fetch fails on the first attempt.\n\nIt retries twice, then writes the log.",
+    });
+
+    expect(buildAgentDetails(record).replyPreview).toBe("Vendor fetch fails on the first attempt.");
+  });
+
+  it("carries the first text line of a reply that opens with blank lines", () => {
+    const record = makeRecord({ result: "\n   \n  Fixed the flake.\n\nDone." });
+
+    expect(buildAgentDetails(record).replyPreview).toBe("Fixed the flake.");
+  });
+
+  it.each(["", "   \n\t\n  "])("carries no preview for the blank reply %j", (result) => {
+    expect(buildAgentDetails(makeRecord({ result })).replyPreview).toBeUndefined();
+  });
+
+  it("carries no preview when the record has no reply", () => {
+    expect(buildAgentDetails(makeRecord({ result: undefined })).replyPreview).toBeUndefined();
+  });
+
+  it("carries no preview when only the appended error note would be readable", () => {
+    const record = makeRecord({
+      result: "",
+      error: "model failed to load",
+      lifecycle: { status: "error", startedAt: 1000, started: true },
+    });
+
+    expect(buildAgentDetails(record).replyPreview).toBeUndefined();
+  });
+
+  it.each(["Error: the fixture never ran.", "(nothing to do)", '  [Subagent "builder" a1b2c3d4 completed]'])(
+    "carries the reply line even when it reads like framing (%s)",
+    (result) => {
+      expect(buildAgentDetails(makeRecord({ result })).replyPreview).toBe(result.trim());
+    },
+  );
+
+  it.each([
+    ["stopped", { stoppedBy: "user" }],
+    ["aborted", {}],
+    ["turn_limited", {}],
+  ] as const)("carries the reply line and not the status note under the %s status", (status, lifecycle) => {
+    const record = makeRecord({
+      result: "Done.",
+      lifecycle: { status, startedAt: 1000, completedAt: 2000, started: true, ...lifecycle },
+    });
+
+    expect(buildAgentDetails(record, { includeStats: true, includeStatus: true }).replyPreview).toBe("Done.");
   });
 });

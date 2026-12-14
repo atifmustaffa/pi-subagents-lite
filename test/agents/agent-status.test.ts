@@ -1,6 +1,7 @@
 /** Behavior tests for AgentStatus list selection. */
 
 import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
+import type { AgentRecord } from "../../src/types.js";
 import { asExtensionContext } from "../pi-boundaries.js";
 import { shellMock } from "../fixtures.js";
 
@@ -17,6 +18,52 @@ vi.mock("../../src/shell.js", () =>
 );
 
 import { executeAgentStatusTool } from "../../src/agents/agent-status.js";
+
+interface FixtureRecord {
+  id: string;
+  type: string;
+  status: AgentRecord["lifecycle"]["status"];
+  note?: string;
+  workflow?: boolean;
+  worktreePath?: string;
+  branch?: string;
+}
+
+/** A record as the manager holds it: workflow runs carry `workflow`, subagents do not. */
+function makeRecord(fixture: FixtureRecord): AgentRecord {
+  return {
+    id: fixture.id,
+    display: {
+      type: fixture.type,
+      description: "",
+      ...(fixture.worktreePath === undefined ? {} : { worktreePath: fixture.worktreePath }),
+      ...(fixture.branch === undefined ? {} : { worktreeLabel: fixture.branch }),
+    },
+    lifecycle: { status: fixture.status, startedAt: 100, started: true },
+    execution: { settled: false, settlementCount: 0 },
+    stats: { toolUses: 0, compactionCount: 0, lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 } },
+    ...(fixture.workflow === false
+      ? {}
+      : {
+          workflow: {
+            name: fixture.type,
+            prompt: "audit the diff",
+            remoteId: `wf-${fixture.id.slice(0, 8)}`,
+            progress: [],
+            ...(fixture.note ? { note: fixture.note } : {}),
+          },
+        }),
+  };
+}
+
+const WORKFLOW_RECORD: FixtureRecord = { id: "aaaa1111aaaa1111", type: "audit", status: "running" };
+
+function statusText(records: AgentRecord[]): Promise<string> {
+  mockListAgents.mockReturnValue(records);
+  return executeAgentStatusTool("call", {}, undefined, undefined, asExtensionContext({})).then(
+    (result) => result.content[0].text,
+  );
+}
 
 describe("AgentStatus", () => {
   beforeEach(() => {
@@ -68,5 +115,81 @@ describe("AgentStatus", () => {
     expect(output.indexOf("ccc33333")).toBeLessThan(output.indexOf("ddd44444"));
     expect(output).not.toContain("eee55555");
     expect(result.isError).toBeUndefined();
+  });
+
+  it("names a workflow record by the run and its state instead of calling it Agent", async () => {
+    const output = await statusText([makeRecord(WORKFLOW_RECORD)]);
+
+    expect(output).toMatch(/aaaa1111 \(audit workflow\) running/);
+    expect(output).not.toContain("(Agent)");
+  });
+
+  it("prints a record's live note as written", async () => {
+    const note = [
+      "Workflow run aaaa1111 is still running remotely.",
+      "The state is unknown after 5 observations: nothing was stopped, and observation was handed back.",
+      "Check it later with AgentStatus using id aaaa1111.",
+    ].join("\n");
+
+    const output = await statusText([makeRecord({ ...WORKFLOW_RECORD, note })]);
+
+    expect(output).toContain(note);
+  });
+
+  it("gives every listed record its own line, so a multi-line note cannot swallow the next id", async () => {
+    const note = [
+      "Workflow run aaaa1111 is still running remotely.",
+      "Check it later with AgentStatus using id aaaa1111.",
+    ].join("\n");
+
+    const output = await statusText([
+      makeRecord({ ...WORKFLOW_RECORD, note }),
+      makeRecord({ ...WORKFLOW_RECORD, id: "bbbb2222bbbb2222" }),
+    ]);
+    const listing = output.split("\n\n")[0];
+
+    expect(listing.split("\n")).toEqual([
+      "aaaa1111 (audit workflow) running Workflow run aaaa1111 is still running remotely.",
+      "Check it later with AgentStatus using id aaaa1111.",
+      "bbbb2222 (audit workflow) running",
+    ]);
+  });
+
+  it("names the repository and branch a workflow run is working in", async () => {
+    const output = await statusText([
+      makeRecord({
+        ...WORKFLOW_RECORD,
+        worktreePath: "/srv/local-ci/workspace/anagen-x/ctx-simple-stale",
+        branch: "ctx-simple-stale",
+      }),
+    ]);
+
+    expect(output.split("\n\n")[0]).toBe(
+      "aaaa1111 (audit workflow) running, worktree_path: /srv/local-ci/workspace/anagen-x/ctx-simple-stale, branch: ctx-simple-stale",
+    );
+  });
+
+  it("lists the description and worktree_path of each agent when present", async () => {
+    mockListAgents.mockReturnValue([
+      {
+        id: "aaa11111aaa11111",
+        display: { type: "builder", description: "Build the\n  parser", worktreePath: "/repo/.worktrees/parser" },
+        lifecycle: { status: "running", startedAt: 100 },
+      },
+      {
+        id: "bbb22222bbb22222",
+        display: { type: "reviewer", description: "" },
+        lifecycle: { status: "queued", startedAt: 90 },
+      },
+    ]);
+
+    const result = await executeAgentStatusTool("call", {}, undefined, undefined, asExtensionContext({}));
+
+    expect(result.content[0].text.split("\n\n")[0]).toBe(
+      [
+        "aaa11111 (builder) running, description: Build the parser, worktree_path: /repo/.worktrees/parser",
+        "bbb22222 (reviewer) queued",
+      ].join("\n"),
+    );
   });
 });
